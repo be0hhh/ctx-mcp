@@ -132,20 +132,6 @@ pub fn op_search(
     let hit_set = collect_search_hits(
         svc, query, roots, options.max_results, options.code_only, cwd, Instant::now() + SEARCH_TIMEOUT,
     )?;
-    if hit_set.hits.is_empty() {
-        let msg = if hit_set.scan_truncated {
-            let why = hit_set
-                .incomplete_note
-                .unwrap_or("scan stopped early at budget limit");
-            format!(
-                "0 matches for `{}` (INCOMPLETE scan: {why}; scope with 'dir:pattern' or install ripgrep 'rg').\n",
-                query.trim()
-            )
-        } else {
-            format!("0 matches for `{}`.\n", query.trim())
-        };
-        return Ok(render::cap_text(&msg, options.max_bytes));
-    }
     Ok(render::render(svc, vec![(Ok(hit_set), options)], false, options.max_bytes))
 }
 

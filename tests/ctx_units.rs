@@ -5,9 +5,9 @@ use ctx::base::simd::{
     decimal_digits, fast_hash64, line_slice_at, push_i64, scan_source_bytes,
     search_lines_literals, trigram_bloom64_ascii_lower, ScanError,
 };
-use ctx::engine::op_elf_audit;
+use ctx::engine::{op_elf_audit, op_read_for_host};
 use ctx::parser::{extract_symbols, SymbolKind};
-use ctx::rpc::BrokerService;
+use ctx::rpc::{execute_request, BrokerService};
 use ctx::store::{now_ms, RamStore};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,233 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn rendered_line_numbers(text: &str) -> Vec<usize> {
+    text.lines()
+        .filter_map(|line| line.split_once(':')?.0.parse().ok())
+        .collect()
+}
+
+#[test]
+fn bounded_read_continues_from_the_last_complete_row() {
+    let dir = unique_temp_dir("read-continuation");
+    let svc = BrokerService::new_ephemeral_inproc(dir.join("snapshot.bin"));
+    svc.allowlist.register_hint(&dir, true).unwrap();
+    let rows: String = (1..=8)
+        .map(|n| format!("int row_{n}; // {}\n", "я".repeat(100)))
+        .collect();
+    fs::write(dir.join("Cached.cpp"), &rows).unwrap();
+    fs::write(
+        dir.join("Streamed.cpp"),
+        format!("{rows}// {}\n", "x".repeat(1_048_576)),
+    )
+    .unwrap();
+    let later: Vec<_> = (1..=5).map(|n| format!("Later{n}.cpp:1-1")).collect();
+    for n in 1..=5 {
+        fs::write(dir.join(format!("Later{n}.cpp")), format!("int later_{n};\n")).unwrap();
+    }
+
+    for file in ["Cached.cpp", "Streamed.cpp"] {
+        for hashes in [false, true] {
+            let session = format!("read-continuation-{file}-{hashes}");
+            let mut paths = vec![format!("{file}:1-8")];
+            paths.extend(later.iter().cloned());
+            let first = op_read_for_host(
+                &svc, &paths, 1024, false, Some(&session), Some(&dir), None, hashes,
+            )
+            .unwrap();
+            let emitted = rendered_line_numbers(&first);
+            let last = *emitted.last().expect(&first);
+            assert!(last < 8 && first.len() <= 1024, "{first}");
+            assert_eq!(emitted, (1..=last).collect::<Vec<_>>(), "{first}");
+            let continuation = format!("{file}:{}-8", last + 1);
+            assert!(first.contains(&format!("last line: {last}")), "{first}");
+            assert!(first.contains(&format!("next: {continuation}")), "{first}");
+            assert!(first.contains("Later1.cpp:1-1, Later2.cpp:1-1, Later3.cpp:1-1"), "{first}");
+            assert!(first.contains("(+2 more)"), "{first}");
+            assert!(!first.contains("Later4.cpp"), "{first}");
+            for number in emitted {
+                assert!(first.contains(rows.lines().nth(number - 1).unwrap()), "{first}");
+            }
+
+            let next = op_read_for_host(
+                &svc, &[continuation], 4096, false, Some(&session), Some(&dir), None, hashes,
+            )
+            .unwrap();
+            assert_eq!(rendered_line_numbers(&next), (last + 1..=8).collect::<Vec<_>>(), "{next}");
+        }
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn bounded_read_reports_an_oversized_first_row_without_partial_output() {
+    let dir = unique_temp_dir("oversized-row");
+    let svc = BrokerService::new_ephemeral_inproc(dir.join("snapshot.bin"));
+    svc.allowlist.register_hint(&dir, true).unwrap();
+    let rows = format!("// {}\nint after_oversized;\n", "я".repeat(1024));
+    fs::write(dir.join("Cached.cpp"), &rows).unwrap();
+    fs::write(
+        dir.join("Streamed.cpp"),
+        format!("{rows}// {}\n", "x".repeat(1_048_576)),
+    )
+    .unwrap();
+    for file in ["Cached.cpp", "Streamed.cpp"] {
+        let reply = op_read_for_host(
+            &svc, &[format!("{file}:1-2")], 1024, false, None, Some(&dir), None, true,
+        );
+        let text = match reply { Ok(text) | Err(text) => text };
+        assert!(text.contains("line 1") && text.contains("exceeds"), "{text}");
+        assert!(text.len() <= 1024, "{text}");
+        assert!(rendered_line_numbers(&text).is_empty(), "{text}");
+        assert!(!text.contains(&format!("next: {file}:1-2")), "{text}");
+
+        let resumed = op_read_for_host(
+            &svc, &[format!("{file}:1-2")], 4096, false, None, Some(&dir), None, true,
+        )
+        .unwrap();
+        assert_eq!(rendered_line_numbers(&resumed), [1, 2], "{resumed}");
+        assert!(resumed.contains(rows.lines().next().unwrap()), "{resumed}");
+        assert!(resumed.contains("int after_oversized;"), "{resumed}");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn bounded_read_does_not_reserve_a_continuation_for_a_batch_that_fits() {
+    let dir = unique_temp_dir("read-full-budget");
+    let svc = BrokerService::new_ephemeral_inproc(dir.join("snapshot.bin"));
+    svc.allowlist.register_hint(&dir, true).unwrap();
+    let first = format!("// {}", "x".repeat(837));
+    let second = "int tail;";
+    fs::write(dir.join("First.cpp"), format!("{first}\n")).unwrap();
+    fs::write(dir.join("Tail.cpp"), format!("{second}\n")).unwrap();
+
+    let text = op_read_for_host(
+        &svc,
+        &["First.cpp".into(), "Tail.cpp".into()],
+        1024,
+        false,
+        None,
+        Some(&dir),
+        None,
+        false,
+    )
+    .unwrap();
+    let body: Vec<_> = text.lines().filter_map(|line| line.strip_prefix("1: ")).collect();
+    assert_eq!(body, [first.as_str(), second], "{text}");
+    assert!(text.len() <= 1024 && !text.contains("exceeds") && !text.contains("next:"), "{text}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn bounded_read_keeps_unread_hint_when_long_selectors_fill_the_budget() {
+    let dir = unique_temp_dir("read-selector-budget");
+    let svc = BrokerService::new_ephemeral_inproc(dir.join("snapshot.bin"));
+    svc.allowlist.register_hint(&dir, true).unwrap();
+    let first = format!("// {}", "x".repeat(467));
+    fs::write(dir.join("A.cpp"), format!("{first}\n")).unwrap();
+    let long_missing = format!("{}/{}.rs", "x".repeat(200), "y".repeat(214));
+    let short_missing = format!("{}.rs", "z".repeat(17));
+    let request = Json::obj(vec![
+        ("op", Json::Str("read".into())),
+        ("cwd", Json::Str(dir.to_str().unwrap().into())),
+        ("max_bytes", Json::Int(1024)),
+        ("paths", Json::Arr(vec![
+            Json::Str("A.cpp:1-1".into()),
+            Json::Str("missing.rs".into()),
+            Json::Str(long_missing),
+            Json::Str(short_missing),
+        ])),
+    ]);
+    let reply = execute_request(&svc, &request);
+    assert_eq!(reply.get_bool("ok"), Some(true), "{reply:?}");
+    let text = reply.get_str("text").unwrap();
+    assert!(text.len() <= 1024 && text.contains(&first), "{text}");
+    assert!(text.contains("left unread") && text.contains("later:"), "{text}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn search_batch_distinguishes_empty_incomplete_and_capped_and_reports_cache_use() {
+    let dir = unique_temp_dir("search-status");
+    let svc = BrokerService::new_ephemeral_inproc(dir.join("snapshot.bin"));
+    svc.allowlist.register_hint(&dir, true).unwrap();
+    fs::write(dir.join("Anchor.cpp"), "int known_anchor;\n").unwrap();
+    let dense: String = (1..=300)
+        .map(|n| format!("int dense_needle_{n}; // {}\n", "x".repeat(100)))
+        .collect();
+    fs::write(dir.join("Dense.cpp"), dense).unwrap();
+
+    let request = |max_bytes| {
+        Json::obj(vec![
+            ("op", Json::Str("search".into())),
+            ("cwd", Json::Str(dir.to_str().unwrap().into())),
+            (
+                "q",
+                Json::Arr(
+                    ["Anchor.cpp:known_anchor", "Anchor.cpp:missing_needle", "Dense.cpp:dense_needle"]
+                        .into_iter()
+                        .map(|query| Json::Str(query.into()))
+                        .collect(),
+                ),
+            ),
+            ("max_results", Json::Int(4)),
+            ("max_bytes", Json::Int(max_bytes)),
+        ])
+    };
+    let full = execute_request(&svc, &request(4096));
+    assert_eq!(full.get_bool("ok"), Some(true), "{full:?}");
+    let full = full.get_str("text").unwrap();
+    let (anchored, after_anchor) = full.split_once("\n[2]\n").expect(full);
+    let (empty, incomplete) = after_anchor.split_once("\n[3]\n").expect(full);
+    assert!(anchored.contains("Matches (1):") && anchored.contains("Anchor.cpp:1:"), "{full}");
+    assert_eq!(empty.trim(), "0 matches", "{full}");
+    assert!(incomplete.contains("INCOMPLETE") && incomplete.contains("Dense.cpp"), "{full}");
+    assert!(!full.contains("response capped"), "{full}");
+
+    let capped = execute_request(&svc, &request(420));
+    assert_eq!(capped.get_bool("ok"), Some(true), "{capped:?}");
+    let capped = capped.get_str("text").unwrap();
+    assert!(capped.len() <= 420, "{capped}");
+    assert!(capped.contains("Anchor.cpp:1:") && capped.contains("[2]\n0 matches"), "{capped}");
+    assert!(capped.lines().any(|line| line.contains("queries 3") && line.contains("response capped")), "{capped}");
+
+    let status = execute_request(&svc, &Json::obj(vec![("op", Json::Str("status".into()))]));
+    let metrics = status.get("status").unwrap().get("search").unwrap();
+    assert_eq!(metrics.get_i64("cache_misses"), Some(3), "{status:?}");
+    assert_eq!(metrics.get_i64("cache_hits"), Some(3), "{status:?}");
+    assert_eq!(metrics.get_i64("cache_coalesced"), Some(0), "{status:?}");
+    assert_eq!(metrics.get_i64("output_calls"), Some(2), "{status:?}");
+    assert_eq!(metrics.get_i64("output_bytes"), Some((full.len() + capped.len()) as i64), "{status:?}");
+    assert_eq!(metrics.get_i64("output_capped"), Some(1), "{status:?}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn search_batch_marks_only_queries_that_lose_results() {
+    let dir = unique_temp_dir("search-cap-layout");
+    let svc = BrokerService::new_ephemeral_inproc(dir.join("snapshot.bin"));
+    svc.allowlist.register_hint(&dir, true).unwrap();
+    fs::write(dir.join("a.cpp"), "// short_layout\n// short_layout\n").unwrap();
+    fs::write(dir.join("b.cpp"), format!("// long_layout_{}\n", "z".repeat(200))).unwrap();
+    let request = Json::obj(vec![
+        ("op", Json::Str("search".into())),
+        ("cwd", Json::Str(dir.to_str().unwrap().into())),
+        ("max_bytes", Json::Int(180)),
+        ("q", Json::Arr(vec![
+            Json::Str("a.cpp:short_layout".into()),
+            Json::Str("b.cpp:long_layout".into()),
+        ])),
+    ]);
+    let reply = execute_request(&svc, &request);
+    assert_eq!(reply.get_bool("ok"), Some(true), "{reply:?}");
+    let text = reply.get_str("text").unwrap();
+    assert!(text.len() <= 180, "{text}");
+    assert!(text.contains("a.cpp:1:") && text.contains("a.cpp:2:"), "{text}");
+    assert!(text.ends_with("queries 2 ... [response capped]\n"), "{text}");
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

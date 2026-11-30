@@ -7,8 +7,10 @@
 
 use super::rank::SearchHitSet;
 use super::{search_time_left, SearchError};
+use crate::base::json::Json;
 use crate::base::simd::FastHashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -163,8 +165,53 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
+/// Aggregate counts for this broker's lifetime. No search inputs or results are retained.
+#[derive(Default)]
+pub(crate) struct SearchMetrics {
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+    cache_coalesced: AtomicU64,
+    wait_ns: AtomicU64,
+    compute_ns: AtomicU64,
+    output_calls: AtomicU64,
+    output_bytes: AtomicU64,
+    output_capped: AtomicU64,
+}
+
+impl SearchMetrics {
+    pub(crate) fn record_output(&self, bytes: usize, capped: bool) {
+        self.output_calls.fetch_add(1, Ordering::Relaxed);
+        self.output_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        if capped {
+            self.output_capped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn status(&self) -> Json {
+        let count = |n: &AtomicU64| Json::Int(n.load(Ordering::Relaxed) as i64);
+        Json::obj(vec![
+            ("cache_hits", count(&self.cache_hits)),
+            ("cache_misses", count(&self.cache_misses)),
+            ("cache_coalesced", count(&self.cache_coalesced)),
+            ("wait_ns", count(&self.wait_ns)),
+            ("compute_ns", count(&self.compute_ns)),
+            ("output_calls", count(&self.output_calls)),
+            ("output_bytes", count(&self.output_bytes)),
+            ("output_capped", count(&self.output_capped)),
+        ])
+    }
+}
+
+fn timed<T>(elapsed_ns: &AtomicU64, f: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = f();
+    elapsed_ns.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    result
+}
+
 pub struct SearchCache {
     state: Mutex<CacheState>,
+    pub(crate) metrics: SearchMetrics,
 }
 
 impl Default for SearchCache {
@@ -177,6 +224,7 @@ impl SearchCache {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(CacheState::default()),
+            metrics: SearchMetrics::default(),
         }
     }
 
@@ -244,11 +292,16 @@ impl SearchCache {
                 Action::Lead(slot)
             }
         };
+        let compute = || timed(&self.metrics.compute_ns, || compute(deadline));
 
         match action {
-            Action::Hit(hit_set) => Ok(hit_set),
+            Action::Hit(hit_set) => {
+                self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+                Ok(hit_set)
+            }
             Action::Wait(slot) => {
-                let wait_res = {
+                self.metrics.cache_coalesced.fetch_add(1, Ordering::Relaxed);
+                let wait_res = timed(&self.metrics.wait_ns, || {
                     let guard = slot
                         .outcome
                         .lock()
@@ -268,7 +321,7 @@ impl SearchCache {
                         | InflightOutcome::TimedOut
                         | InflightOutcome::Panicked => Ok(None),
                     }
-                }?;
+                })?;
 
                 if let Some(hit_set) = wait_res {
                     return Ok(hit_set);
@@ -277,7 +330,7 @@ impl SearchCache {
                 // Leader timed out (or panicked) while waiter still has deadline budget:
                 // recompute locally instead of inheriting the leader's short timeout.
                 search_time_left(deadline)?;
-                let computed = Arc::new(compute(deadline)?);
+                let computed = Arc::new(compute()?);
                 if is_still_fresh() {
                     if let Ok(mut st) = self.state.lock() {
                         st.insert_entry(key, Arc::clone(&computed), Instant::now());
@@ -286,13 +339,14 @@ impl SearchCache {
                 Ok(computed)
             }
             Action::Lead(slot) => {
+                self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
                 let guard = InflightGuard {
                     cache: self,
                     key,
                     slot,
                     completed: false,
                 };
-                match compute(deadline) {
+                match compute() {
                     Ok(hit_set) => {
                         let arc = Arc::new(hit_set);
                         let store_entry = is_still_fresh().then(|| (Instant::now(), Arc::clone(&arc)));

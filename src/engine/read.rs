@@ -1,6 +1,6 @@
 use super::{AGY_MCP_INLINE_CAP, DEFAULT_READ_MAX_BYTES};
 use crate::base::security::is_sensitive_path;
-use crate::base::simd::{decimal_digits, line_hash3, push_u32, push_usize};
+use crate::base::simd::{decimal_digits, line_hash3, push_usize};
 use crate::rpc::BrokerService;
 use crate::store::{
     display_workspace_path, resolve_input_path, CachedFile, DeltaHit, MissingResolution, RamStore,
@@ -100,16 +100,50 @@ pub fn op_read_for_host(
     }
     let expanded_specs = expand_multi_range_specs(specs);
     let budget = max_bytes.clamp(1024, DEFAULT_READ_MAX_BYTES << 1);
+    let cap = ReadCap { budget, inline_dedup_cap };
     let mut out = String::new();
     let mut any_ok = false;
     let mut pending_reads: Vec<(PathBuf, PathBuf, usize, usize)> = Vec::new();
+    let mut checkpoint: Option<ReadCheckpoint> = None;
+    let mut capped = false;
 
     for (index, spec) in expanded_specs.iter().enumerate() {
+        let later = &expanded_specs[index + 1..];
+        let soft_limit = if later.is_empty() { budget } else { budget - 512 };
+        let room = budget - out.len();
+        // Preserve the same response bound for refusals, errors and dedup summaries.
+        macro_rules! status {
+            ($message:expr) => {{
+                let message = $message;
+                if out.len() + message.len() > soft_limit {
+                    let footer = cap.footer(room, index, None, None, later, false);
+                    if footer.len() <= room {
+                        let available = room - footer.len();
+                        let mut tail = String::new();
+                        if message.len() <= available {
+                            tail.push_str(&message);
+                        } else if available >= 4 {
+                            let mut end = available - 4;
+                            while !message.is_char_boundary(end) { end -= 1; }
+                            tail.push_str(&message[..end]);
+                            tail.push_str("...\n");
+                        }
+                        tail.push_str(&footer);
+                        checkpoint = Some(ReadCheckpoint { keep: out.len(), tail, reads: pending_reads.len(), partial: None });
+                    }
+                }
+                if message.len() <= room {
+                    out.push_str(&message);
+                    continue;
+                }
+                capped = true;
+                break;
+            }};
+        }
         let (raw_p, slice) = parse_path_slice_spec(spec);
         let resolved = resolve_input_path(raw_p, cwd);
         if is_sensitive_path(&resolved) {
-            out.push_str(&format!("=== {} [REFUSED: sensitive path] ===\n", raw_p));
-            continue;
+            status!(format!("=== {} [REFUSED: sensitive path] ===\n", raw_p));
         }
         if !resolved.exists() {
             let hint_note = cwd
@@ -122,17 +156,16 @@ pub fn op_read_for_host(
                     }
                     MissingResolution::NotFound => String::new(),
                 });
-            out.push_str(&format!("=== {raw_p} [ERROR: file does not exist{hint_note}] ===\n"));
-            continue;
+            status!(format!("=== {raw_p} [ERROR: file does not exist{hint_note}] ===\n"));
         }
         let (canon, ws_root) = match svc.allowlist.admit_file(&resolved, cwd) {
             Ok(pair) => pair,
-            Err(msg) => { out.push_str(&format!("=== {raw_p} [{msg}] ===\n")); continue; }
+            Err(msg) => status!(format!("=== {raw_p} [{msg}] ===\n")),
         };
         let meta = match fs::metadata(&canon) {
             Ok(m) if m.is_file() => m,
-            Ok(_) => { out.push_str(&format!("=== {raw_p} [ERROR: is a directory; use `ctx outline`] ===\n")); continue; }
-            Err(e) => { out.push_str(&format!("=== {raw_p} [ERROR: {e}] ===\n")); continue; }
+            Ok(_) => status!(format!("=== {raw_p} [ERROR: is a directory; use `ctx outline`] ===\n")),
+            Err(e) => status!(format!("=== {raw_p} [ERROR: {e}] ===\n")),
         };
 
         let mut delta_hit: Option<DeltaHit> = None;
@@ -145,11 +178,10 @@ pub fn op_read_for_host(
                 match svc.store.check_session_read(sk, &canon, Some(&ws_root), rs, re) {
                     SessionReadStatus::Unchanged(dup) => {
                         any_ok = true;
-                        out.push_str(&format!(
+                        status!(format!(
                             "=== {} [ALREADY IN CONTEXT: lines {}-{} of {} unchanged; pass --force to reload] ===\nOutline: {}\n\n",
                             dup.rel_path, dup.covered_start, dup.covered_end, dup.total_lines, dup.outline_summary
                         ));
-                        continue;
                     }
                     SessionReadStatus::Changed(delta) => delta_hit = Some(delta),
                     SessionReadStatus::Miss => {}
@@ -157,114 +189,134 @@ pub fn op_read_for_host(
             }
         }
 
-        if meta.len() as usize > MAX_SINGLE_FILE_CACHE_BYTES {
-            let rel = display_workspace_path(&canon, Some(&ws_root));
-            if let Some((s, e)) = slice {
-                let remain = budget.saturating_sub(out.len());
-                if remain < 256 {
-                    out.push_str("... [batch max_bytes reached]\n");
-                    break;
-                }
-                match RamStore::stream_large_slice(&canon, s, e, remain) {
-                    Ok((text, actual_s, actual_e)) => {
-                        any_ok = true;
-                        let body = if hashes { reformat_large_slice_with_hashes(&text, remain) } else { text };
-                        out.push_str(&format!("=== {rel} (lines {actual_s}-{actual_e}, large file {}B) ===\n{body}\n", meta.len()));
-                    }
-                    Err(err) => out.push_str(&format!("=== {rel} [ERROR: {err}] ===\n")),
-                }
-            } else {
-                out.push_str(&format!("=== {rel} [FILE > 1 MiB ({} bytes): pass explicit slice {rel}:1-400] ===\n", meta.len()));
+        let large = meta.len() > MAX_SINGLE_FILE_CACHE_BYTES as u64;
+        let entry = if large {
+            if slice.is_none() {
+                let rel = display_workspace_path(&canon, Some(&ws_root));
+                status!(format!("=== {rel} [FILE > 1 MiB ({} bytes): pass explicit slice {rel}:1-400] ===\n", meta.len()));
             }
-            continue;
-        }
-
-        match svc.store.get_full_entry(&canon, Some(&ws_root)) {
-            Ok(entry) => {
-                any_ok = true;
-                let total = (entry.line_count as usize).max(1);
-                let (s, e) = match slice {
-                    Some((a, b)) => (a.min(total).max(1), b.min(total).max(1)),
-                    None => (1, total),
-                };
-
-                let cap_note = format_cap_note(budget, expanded_specs.len() - index - 1, inline_dedup_cap, true);
-                let content_limit = budget.saturating_sub(cap_note.len() + 1);
-                let other_note = format_other_actor_note(svc, session_key, &ws_root, &entry.rel_path);
-                if let Some(ref delta) = delta_hit {
-                    if let Some((delta_sec, rec_s, rec_e)) = try_format_delta_section(
-                        &entry, delta, slice, s, e, hashes, other_note.as_deref(),
-                    ) {
-                        if out.len() + delta_sec.len() <= content_limit {
-                            out.push_str(&delta_sec);
-                            pending_reads.push((canon.clone(), ws_root.clone(), rec_s, rec_e));
-                            if out.len() >= budget { break; }
-                            continue;
+            None
+        } else {
+            match svc.store.get_full_entry(&canon, Some(&ws_root)) {
+                Ok(entry) => Some(entry),
+                Err(err) => status!(format!("=== {raw_p} [ERROR: {err}] ===\n")),
+            }
+        };
+        let (s, e, mut header) = if let Some(entry) = entry.as_ref() {
+            let total = (entry.line_count as usize).max(1);
+            let (s, e) = slice.map_or((1, total), |(a, b)| (a.min(total), b.min(total)));
+            let other_note = format_other_actor_note(svc, session_key, &ws_root, &entry.rel_path);
+            if let Some(delta) = delta_hit.as_ref() {
+                if let Some((text, rec_s, rec_e)) = try_format_delta_section(
+                    entry, delta, slice, s, e, hashes, other_note.as_deref(),
+                ) {
+                    if text.len() <= room {
+                        if out.len() + text.len() > soft_limit {
+                            let tail = cap.footer(room, index, None, Some((raw_p, s, e)), later, false);
+                            if tail.len() <= room {
+                                checkpoint = Some(ReadCheckpoint { keep: out.len(), tail, reads: pending_reads.len(), partial: None });
+                            }
                         }
+                        any_ok = true;
+                        out.push_str(&text);
+                        pending_reads.push((canon, ws_root, rec_s, rec_e));
+                        continue;
                     }
-                }
-                let line_overhead = if hashes { 12 } else { 8 };
-                let approx_cap = (entry.size_bytes as usize + (e - s + 2) * line_overhead).min(budget);
-                let mut section = String::with_capacity(approx_cap.max(128));
-                section.push_str("=== "); section.push_str(&entry.rel_path);
-                section.push_str(" (lines "); push_usize(&mut section, s);
-                section.push('-'); push_usize(&mut section, e);
-                section.push_str(" of "); push_usize(&mut section, total);
-                section.push_str(", "); push_u32(&mut section, entry.size_bytes);
-                section.push_str("B) ===\n");
-                if let Some(note) = other_note.as_deref() { section.push_str(note); }
-
-                if out.len() + section.len() > content_limit {
-                    out.push_str(&format_cap_note(budget, expanded_specs.len() - index, inline_dedup_cap, false));
-                    break;
-                }
-                let mut actual_end = None;
-                let mut clipped = false;
-                let max_present = entry.line_count as usize;
-                let prefix_extra = if hashes { 6 } else { 2 };
-                for ln in s..=e {
-                    if ln == 0 || ln > max_present {
-                        break;
-                    }
-                    let line = entry.line_slice(ln as u32);
-                    let row_len = decimal_digits(ln) + prefix_extra + line.len() + 1;
-                    if out.len() + section.len() + row_len > content_limit {
-                        section.push_str(&cap_note);
-                        clipped = true;
-                        break;
-                    }
-                    push_usize(&mut section, ln);
-                    if hashes {
-                        let h3 = line_hash3(line);
-                        section.push(':');
-                        section.push(h3[0] as char);
-                        section.push(h3[1] as char);
-                        section.push(h3[2] as char);
-                        section.push_str("| ");
-                    } else {
-                        section.push_str(": ");
-                    }
-                    section.push_str(line);
-                    section.push('\n');
-                    actual_end = Some(ln);
-                }
-                section.push('\n');
-                out.push_str(&section);
-                if let Some(actual_end) = actual_end {
-                    pending_reads.push((canon.clone(), ws_root.clone(), s, actual_end));
-                }
-                if clipped {
-                    break;
                 }
             }
-            Err(err) => {
-                out.push_str(&format!("=== {} [ERROR: {}] ===\n", raw_p, err));
+            let mut header = format!("=== {} (lines {s}-{e} of {total}, {}B) ===\n", entry.rel_path, entry.size_bytes);
+            if let Some(note) = other_note { header.push_str(&note); }
+            (s, e, header)
+        } else {
+            let (s, e) = slice.expect("large file reads require a slice");
+            let rel = display_workspace_path(&canon, Some(&ws_root));
+            (s, e, format!("=== {rel} (lines {s}-{e}, large file {}B) ===\n", meta.len()))
+        };
+
+        // The streamed header displays the last emitted line, which may be
+        // shorter than the requested end when the range extends past EOF.
+        let header_base = out.len() + header.len() + 1 - if large { decimal_digits(e) } else { 0 };
+        let mut body = String::new();
+        let mut actual_end = None;
+        let mut clipped = false;
+        let mut emit = |ln: usize, line: &str| {
+            let line_digits = decimal_digits(ln);
+            let row_len = line_digits + if hashes { 6 } else { 2 } + line.len() + 1;
+            let used = header_base + if large { line_digits } else { 0 };
+            if used + body.len() + row_len > budget {
+                clipped = true;
+                return false;
+            }
+            push_usize(&mut body, ln);
+            if hashes {
+                let [a, b, c] = line_hash3(line);
+                body.extend([':', a as char, b as char, c as char]);
+                body.push_str("| ");
+            } else {
+                body.push_str(": ");
+            }
+            body.push_str(line);
+            body.push('\n');
+            actual_end = Some(ln);
+            true
+        };
+        if let Some(entry) = entry.as_ref() {
+            for ln in s..=e.min(entry.line_count as usize) {
+                if !emit(ln, entry.line_slice(ln as u32)) { break; }
+            }
+        } else if let Err(err) = RamStore::stream_large_slice(&canon, s, e, emit) {
+            status!(format!("=== {raw_p} [ERROR: {err}] ===\n"));
+        }
+        any_ok = true;
+        let large_header = |last: Option<usize>| {
+            let rel = display_workspace_path(&canon, Some(&ws_root));
+            match last {
+                Some(end) => format!("=== {rel} (lines {s}-{end}, large file {}B) ===\n", meta.len()),
+                None => format!("=== {rel} (no lines, large file {}B) ===\n", meta.len()),
+            }
+        };
+        if large { header = large_header(actual_end); }
+        let filled = out.len() + header.len() + body.len() + 1;
+        clipped |= filled > budget;
+        if clipped || filled > soft_limit {
+            // Keep one whole-row fallback near the boundary. A batch that fits in
+            // full never pays the footer in its output or loses session coverage.
+            let mut size = body.len();
+            let mut last = actual_end;
+            loop {
+                if clipped || last != actual_end || last.is_none() {
+                    let next = last.map_or(s, |ln| ln + 1);
+                    let oversized = last.is_none() && out.is_empty() && (clipped || actual_end.is_some());
+                    let footer = cap.footer(room, index, last, Some((raw_p, next, e)), later, oversized);
+                    let cut_header = if large { large_header(last) } else { header.clone() };
+                    if footer.len() <= room && (size == 0 || cut_header.len() + size + footer.len() <= room) {
+                        let mut tail = if cut_header.len() + size + footer.len() <= room { cut_header } else { String::new() };
+                        tail.push_str(&body[..size]);
+                        tail.push_str(&footer);
+                        let partial = last.filter(|_| entry.is_some()).map(|end| (canon.clone(), ws_root.clone(), s, end));
+                        checkpoint = Some(ReadCheckpoint { keep: out.len(), tail, reads: pending_reads.len(), partial });
+                        break;
+                    }
+                }
+                if size == 0 { break; }
+                size = body[..size - 1].rfind('\n').map_or(0, |p| p + 1);
+                last = last.and_then(|ln| (ln > s).then(|| ln - 1));
             }
         }
-
-        if out.len() >= budget {
-            break;
+        if clipped { capped = true; break; }
+        out.push_str(&header);
+        out.push_str(&body);
+        if let Some(end) = actual_end {
+            if entry.is_some() { pending_reads.push((canon, ws_root, s, end)); }
         }
+        out.push('\n');
+    }
+    if capped {
+        let cut = checkpoint.expect("the first request has the full budget for a cap note");
+        out.truncate(cut.keep);
+        out.push_str(&cut.tail);
+        pending_reads.truncate(cut.reads);
+        if let Some(span) = cut.partial { pending_reads.push(span); }
     }
     if !any_ok {
         return Err(out.trim().to_string());
@@ -461,26 +513,60 @@ fn try_format_delta_section(
     Some((sec, rec_s, rec_e))
 }
 
-fn reformat_large_slice_with_hashes(text: &str, remain: usize) -> String {
-    let mut hashed = String::with_capacity(text.len().min(remain));
-    for raw_line in text.lines() {
-        if let Some((ln_str, body)) = raw_line.split_once(": ") {
-            if !ln_str.is_empty() && ln_str.bytes().all(|b| b.is_ascii_digit()) {
-                if hashed.len() + ln_str.len() + 6 + body.len() + 33 > remain {
-                    hashed.push_str("... [truncated at max_bytes]\n");
-                    break;
-                }
-                let h3 = line_hash3(body);
-                hashed.push_str(ln_str);
-                hashed.extend([':', h3[0] as char, h3[1] as char, h3[2] as char]);
-                hashed.push_str("| "); hashed.push_str(body); hashed.push('\n');
-                continue;
+struct ReadCap {
+    budget: usize,
+    inline_dedup_cap: Option<usize>,
+}
+
+struct ReadCheckpoint {
+    keep: usize,
+    tail: String,
+    reads: usize,
+    partial: Option<(PathBuf, PathBuf, usize, usize)>,
+}
+
+impl ReadCap {
+
+    fn footer(&self, room: usize, index: usize, last: Option<usize>,
+              range: Option<(&str, usize, usize)>, later: &[String], oversized: bool) -> String {
+        let mut text = format_cap_note(self.budget, later.len(), self.inline_dedup_cap, true);
+        match last {
+            Some(line) => text.push_str(&format!("last line: {line}\n")),
+            None => text.push_str("last line: none\n"),
+        }
+        if let Some((raw, start, end)) = range {
+            if oversized {
+                text.push_str(&format!("line {start} exceeds available space at {}B; request the line alone or increase the budget\n", self.budget));
+            }
+            let label = if oversized { "unread" } else { "next" };
+            // The slice parser reserves one-letter prefixes for drive letters.
+            let prefix = if raw.len() == 1 { "./" } else { "" };
+            let suffix = format!(":{start}-{end}\n");
+            let ordinal = format!("request #{}", index + 1);
+            let path_len = prefix.len() + raw.len();
+            if path_len <= ordinal.len() || text.len() + label.len() + 2 + path_len + suffix.len() <= room {
+                text.push_str(&format!("{label}: {prefix}{raw}{suffix}"));
+            } else {
+                text.push_str(&format!("{label}: {ordinal}{suffix}"));
             }
         }
-        if hashed.len() + raw_line.len() + 1 > remain { break; }
-        hashed.push_str(raw_line); hashed.push('\n');
+        if !later.is_empty() {
+            for shown in (0..=later.len().min(3)).rev() {
+                let remaining = later.len() - shown;
+                let count = if remaining > 0 { format!(" (+{remaining} more)") } else { String::new() };
+                let names = &later[..shown];
+                let names_len = names.iter().map(String::len).sum::<usize>() + shown.saturating_sub(1) * 2;
+                if text.len() + "later: \n".len() + names_len + count.len() <= room {
+                    text.push_str("later: ");
+                    text.push_str(&names.join(", "));
+                    text.push_str(&count);
+                    text.push('\n');
+                    break;
+                }
+            }
+        }
+        text
     }
-    hashed
 }
 
 #[cfg(test)]

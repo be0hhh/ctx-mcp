@@ -930,8 +930,8 @@ impl RamStore {
         path: &Path,
         start_line: usize,
         end_line: usize,
-        max_bytes: usize,
-    ) -> Result<(String, usize, usize), String> {
+        mut emit: impl FnMut(usize, &str) -> bool,
+    ) -> Result<(), String> {
         if is_sensitive_path(path) {
             return Err(format!("refusing sensitive path: {}", path.display()));
         }
@@ -939,12 +939,10 @@ impl RamStore {
         let mut reader = BufReader::new(f);
         let mut buf = Vec::with_capacity(256);
         let mut line_no = 0usize;
-        let mut out = String::with_capacity(max_bytes.min(16_384));
         let s = start_line.max(1);
         let e = end_line.max(s);
-        let mut actual_end = s;
 
-        loop {
+        while line_no < e {
             buf.clear();
             let n = reader
                 .read_until(b'\n', &mut buf)
@@ -959,22 +957,13 @@ impl RamStore {
             if line_no < s {
                 continue;
             }
-            if line_no > e {
-                break;
-            }
             let line_str = String::from_utf8_lossy(&buf);
             let trimmed_nl = line_str.trim_end_matches(&['\r', '\n'][..]);
-            if out.len() + trimmed_nl.len() + 14 > max_bytes {
-                out.push_str("... [truncated at max_bytes]\n");
+            if !emit(line_no, trimmed_nl) {
                 break;
             }
-            push_usize(&mut out, line_no);
-            out.push_str(": ");
-            out.push_str(trimmed_nl);
-            out.push('\n');
-            actual_end = line_no;
         }
-        Ok((out, s, actual_end))
+        Ok(())
     }
 
     pub fn format_outline_compact(entry: &CachedFile, max_symbols: usize) -> String {

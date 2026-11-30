@@ -470,21 +470,17 @@ fn execute_request_inner(
             let result = search_request(svc, req, options, cwd.as_deref());
             match result {
                 Ok(text) => Json::obj(vec![("ok", Json::Bool(true)), ("text", Json::Str(text))]),
-                Err(SearchError::Busy) => error_reply(
-                    "search_busy",
-                    &cap_text("all ctx search slots are busy", options.max_bytes),
-                    true,
-                ),
-                Err(SearchError::Timeout) => error_reply(
-                    "search_timeout",
-                    &cap_text(
-                        "ctx search timed out while collecting candidates",
-                        options.max_bytes,
-                    ),
-                    false,
-                ),
-                Err(SearchError::Failed(error)) => {
-                    error_reply("search_failed", &cap_text(&error, options.max_bytes), false)
+                Err(err) => {
+                    let (code, message, retryable) = match &err {
+                        SearchError::Busy => ("search_busy", "all ctx search slots are busy", true),
+                        SearchError::Timeout => (
+                            "search_timeout", "ctx search timed out while collecting candidates", false,
+                        ),
+                        SearchError::Failed(error) => ("search_failed", error.as_str(), false),
+                    };
+                    let text = cap_text(message, options.max_bytes);
+                    svc.search_cache.metrics.record_output(text.len(), message.len() > options.max_bytes);
+                    error_reply(code, &text, retryable)
                 }
             }
         }

@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 const CAPPED: &str = "... [response capped]\n";
 const FOOTER_MAX_BYTES: usize = 180;
+const CAPPED_QUERIES: &str = "queries ";
 
 pub fn cap_text(text: &str, budget: usize) -> String {
     if text.len() <= budget { return text.into(); }
@@ -54,30 +55,30 @@ pub(super) fn render(
                 + s.footer.as_ref().map_or(0, String::len)
         })
         .sum();
-    let mut remaining = budget.saturating_sub(reserved + CAPPED.len());
-    let mut capped = reserved > budget;
+    // Up to six single-digit query numbers, separated by commas and a final space.
+    let number_bytes = if numbered { CAPPED_QUERIES.len() + 2 * sections.len() } else { 0 };
+    let body_budget = budget.saturating_sub(CAPPED.len() + number_bytes);
+    let mut remaining = body_budget.saturating_sub(reserved);
 
     let mut first_rows: Vec<_> = sections
         .iter_mut()
         .map(|s| {
             let mut row = String::new();
-            if !s.hits().is_empty() {
-                s.match_row(svc, &mut row);
-            }
-            row
+            let annotated = !s.hits().is_empty() && s.match_row(svc, &mut row);
+            (row, annotated)
         })
         .collect();
-    if first_rows.iter().map(String::len).sum::<usize>() > remaining {
-        for (s, row) in sections.iter_mut().zip(&mut first_rows) {
+    if first_rows.iter().map(|(row, _)| row.len()).sum::<usize>() > remaining {
+        for (s, (row, annotated)) in sections.iter_mut().zip(&mut first_rows) {
             if let (Some(hit), Some(group)) = (s.hits().first(), s.file.as_ref()) {
                 row.clear();
                 let _ = writeln!(row, "{}:{}: {}", group.path, hit.line, hit.snippet);
+                s.first_row_shortened = *annotated;
                 s.standalone = true;
             }
         }
-        capped = true;
     }
-    for (s, row) in sections.iter_mut().zip(first_rows) {
+    for (s, (row, _)) in sections.iter_mut().zip(first_rows) {
         if row.is_empty() {
             continue;
         }
@@ -85,7 +86,6 @@ pub(super) fn render(
             s.emitted = 1;
         } else {
             s.blocked = true;
-            capped = true;
         }
     }
 
@@ -135,7 +135,6 @@ pub(super) fn render(
                 }
             } else {
                 s.blocked = true;
-                capped = true;
             }
         }
         if !progress {
@@ -144,6 +143,7 @@ pub(super) fn render(
     }
 
     let mut out = String::with_capacity(budget.min(2048));
+    let mut section_ends = Vec::with_capacity(sections.len());
     for s in sections {
         out.push_str(&s.text);
         if let Some(d) = &s.diagnostic {
@@ -152,13 +152,31 @@ pub(super) fn render(
         if let Some(f) = &s.footer {
             out.push_str(f);
         }
-        capped |= !s.append_context(svc, &mut out, &mut remaining);
+        let context_complete = s.append_context(svc, &mut out, &mut remaining);
+        section_ends.push((out.len(), s.blocked || s.first_row_shortened || !context_complete));
     }
-    if capped && out.len() + CAPPED.len() <= budget {
-        out.push_str(CAPPED);
-        return out;
+    let capped = out.len() > budget || section_ends.iter().any(|&(_, cut)| cut);
+    if capped {
+        // An error or the reserved headers alone can exceed a caller's byte limit.
+        let mut end = body_budget.min(out.len());
+        while !out.is_char_boundary(end) { end -= 1; }
+        out.truncate(end);
+        if numbered {
+            let mut numbers = String::new();
+            for (i, &(section_end, cut)) in section_ends.iter().enumerate() {
+                if cut || section_end > end {
+                    if !numbers.is_empty() { numbers.push(','); }
+                    let _ = write!(numbers, "{}", i + 1);
+                }
+            }
+            if out.len() + CAPPED_QUERIES.len() + numbers.len() + 1 + CAPPED.len() <= budget {
+                let _ = write!(out, "{CAPPED_QUERIES}{numbers} ");
+            }
+        }
+        out.push_str(&CAPPED[..CAPPED.len().min(budget - out.len())]);
     }
-    cap_text(&out, budget)
+    svc.search_cache.metrics.record_output(out.len(), capped);
+    out
 }
 
 fn format_omitted_footer(omitted_total: usize, scopes: &[OmittedScope]) -> Option<String> {
@@ -202,6 +220,7 @@ struct Section {
     emitted: usize,
     blocked: bool,
     standalone: bool,
+    first_row_shortened: bool,
     file: Option<FileGroup>,
     pending_row: Option<String>,
 }
@@ -229,35 +248,24 @@ impl Section {
         let mut text = number.map_or_else(String::new, |n| format!("[{n}]\n"));
         let (mut diagnostic, mut footer) = (None, None);
         let set = match result {
-            Ok(set) if set.hits.is_empty() => {
-                if set.scan_truncated {
-                    let why = set
-                        .incomplete_note
-                        .unwrap_or("scan stopped early at budget limit");
-                    let _ = writeln!(
-                        text,
-                        "0 matches (INCOMPLETE scan: {why}; scope with 'dir:pattern' or install ripgrep 'rg')"
-                    );
-                } else {
-                    text.push_str("0 matches\n");
-                }
-                Some(set)
-            }
             Ok(set) => {
-                let inc_suffix = match set.incomplete_note {
-                    Some(why) => format!(" [INCOMPLETE: {why}]"),
-                    None => String::new(),
-                };
-                if set.total_found == set.hits.len() && !set.scan_truncated {
-                    let _ = writeln!(text, "Matches ({}){inc_suffix}:", set.hits.len());
+                if set.hits.is_empty() {
+                    text.push_str(if set.scan_truncated { "0 matches, " } else { "0 matches\n" });
+                } else if set.total_found == set.hits.len() && !set.scan_truncated {
+                    let _ = writeln!(text, "Matches ({}):", set.hits.len());
                 } else {
                     let plus = if set.scan_truncated { "+" } else { "" };
                     let _ = writeln!(
                         text,
-                        "Matches ({} of {}{plus}){inc_suffix}:",
+                        "Matches ({} of {}{plus}):",
                         set.hits.len(),
                         set.total_found
                     );
+                }
+                if set.scan_truncated {
+                    text.push_str("INCOMPLETE scan");
+                    if let Some(why) = set.incomplete_note { let _ = write!(text, ": {why}"); }
+                    text.push('\n');
                 }
                 footer = format_omitted_footer(
                     set.total_found.saturating_sub(set.hits.len()),
@@ -283,6 +291,7 @@ impl Section {
             emitted: 0,
             blocked: false,
             standalone: false,
+            first_row_shortened: false,
             file: None,
             pending_row: None,
         }
@@ -299,11 +308,12 @@ impl Section {
         len
     }
 
-    fn match_row(&mut self, svc: &BrokerService, row: &mut String) {
+    /// Return whether stripping this row down to path, line and snippet would lose metadata.
+    fn match_row(&mut self, svc: &BrokerService, row: &mut String) -> bool {
         let index = self.emitted;
         let Some(set) = self.set.as_deref() else {
             row.clear();
-            return;
+            return false;
         };
         let hits = set.hits.as_slice();
         let hit = &hits[index];
@@ -316,14 +326,16 @@ impl Section {
                 end, path: display_workspace_path(&hit.path, Some(&hit.workspace)), outline, last_scope: None,
             });
         }
-        let Some(group) = self.file.as_mut() else { return; };
+        let Some(group) = self.file.as_mut() else { return false; };
         let outline = group.outline.as_deref();
         let enclosing = outline.and_then(|e| enclosing_scope(e, hit.line));
 
         row.clear();
+        let mut annotated = false;
         if self.options.with_scopes {
             let _ = write!(row, "{}:{}", group.path, hit.line);
             if let Some(e) = outline {
+                annotated = true;
                 if let Some((_, sym)) = enclosing {
                     let _ = write!(row, " [in {} {} L{}-L{}, {}L]", sym.kind.as_str(), sym.name, sym.start_line, sym.end_line, e.line_count);
                 } else {
@@ -337,6 +349,7 @@ impl Section {
                 .map(|(_, s)| s.name.trim_start_matches("::"))
                 .filter(|n| !n.is_empty());
             if let Some(name) = tag {
+                annotated = true;
                 let _ = writeln!(row, "{}:{} [@{name}]: {}", group.path, hit.line, hit.snippet);
             } else {
                 let _ = writeln!(row, "{}:{}: {}", group.path, hit.line, hit.snippet);
@@ -348,11 +361,15 @@ impl Section {
                 group.last_scope = scope;
                 if let Some((_, sym)) = enclosing {
                     let name = sym.name.trim_start_matches("::");
-                    if !name.is_empty() { let _ = writeln!(row, "  @{name}"); }
+                    if !name.is_empty() {
+                        annotated = true;
+                        let _ = writeln!(row, "  @{name}");
+                    }
                 }
             }
             let _ = writeln!(row, "  {}: {}", hit.line, hit.snippet);
         }
+        annotated
     }
 
     fn append_context(&self, svc: &BrokerService, out: &mut String, remaining: &mut usize) -> bool {

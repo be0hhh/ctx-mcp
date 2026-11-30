@@ -748,6 +748,7 @@ pub fn op_status(svc: &BrokerService) -> Json {
             Json::Int(svc.subproc_sem.active_count() as i64),
         ),
         ("peak_subprocs", Json::Int(svc.subproc_sem.peak_count() as i64)),
+        ("search", svc.search_cache.metrics.status()),
         (
             "cache_hits",
             Json::Int(svc.store.cache_hits.load(Ordering::Relaxed) as i64),
