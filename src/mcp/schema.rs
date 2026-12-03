@@ -47,7 +47,7 @@ pub(super) fn tool_schemas(write_enabled: bool) -> Json {
             (
                 "description",
                 Json::Str(
-                    "Read slices (`path:s-e`) or small files from RAM (auto-delta on small session edits; prefer ctx_symbols first for >=350L code files). `hashes=true` adds `ln:h3|` anchors."
+                    "Read slices (`path:s-e`) or small files from RAM with session dedup and auto-delta. `hashes=true` adds `ln:h3|` anchors and bypasses dedup and delta for explicit ranges. Prefer ctx_symbols first for >=350L code files."
                         .into(),
                 ),
             ),

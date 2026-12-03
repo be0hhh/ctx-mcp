@@ -15,19 +15,15 @@ use std::path::{Path, PathBuf};
 const GLOBAL_BLOCK_BEGIN: &str = "<!-- BEGIN AGENT_CTX GLOBAL RULES -->";
 const GLOBAL_BLOCK_END: &str = "<!-- END AGENT_CTX GLOBAL RULES -->";
 
-const GLOBAL_RULES_SNIPPET: &str = "<!-- BEGIN AGENT_CTX GLOBAL RULES -->\n\
-## In-RAM Context Broker (`ctx` / MCP `agent_ctx`)\n\
-\n\
-- **CTX-first & symbol-first**: in Antigravity, call the 8 eager `mcp_agent_ctx_*` tools directly (`ctx_search`, `ctx_inspect`, `ctx_read`, `ctx_symbols`, `ctx_impact`, `ctx_memo`, `ctx_git`, `ctx_edit`); use `call_mcp_tool(ServerName=\"agent_ctx\", ...)` only for lazy tools (`ctx_outline`, `ctx_elf_audit`) without reading `mcp/agent_ctx/*.json` schema files:\n\
-  - Parallel search (`1-6` queries in `q`, `9 KB` AGY MCP cap / `12-14 KiB` CLI batch; bare module stem matches all extensions; lowercase = smart-case; `a|b` alternation): `ctx_search` with `{\"q\": [\"ModOrDir:pattern\", ...]}` (CLI: `ctx search -q \"Mod:pat\"`).\n\
-  - Directory/file triage (`<=80` files, exact line counts, `[>=600L]`/`[OVER 800L]`, `#include`, `[L_start-L_end]` symbols): `ctx_inspect` with `{\"paths\": [\"dir1\", \"dir2\"], \"max_files\": 80}` (CLI: `ctx inspect <paths...>`).\n\
-  - Symbol-first for `>=350L` code files: fetch exact struct/function bodies via `ctx_symbols` (`{\"requests\": [\"ModOrPath#Symbol\"]}`; full body by default, `\"compact\": true` `<=48L` preview, Rust `#Type::method` / `#impl:Type`; CLI: `ctx sym \"Mod#Sym\"`) before full-file reads.\n\
-  - Slices & small files: use `read_file` with `StartLine`/`EndLine` (or full `read_file` for `<350L` files / docs / configs), and `ctx_read` for `>800L` slices (`path:start-end`) or Codex/CLI batches up to `1 MiB`.\n\
-  - Impact, read-only Git & edits: call `ctx_impact` (`targets`) for callers/importers/tests before editing; use `ctx_git` (`diff` with optional `stat: true` | `status` with conflict-marker check | `log` | `show`) instead of raw `git status`/`git diff`; use `ctx_edit` (`edits`/`renames`/`creates` + `verify_absent`) for atomic multi-file changes and new scripts.\n\
-  - Shared context, packs & ChangeFeed (worktree-shared): use `ctx_memo` (`list` | `put` | `get` | `changes` | Shared Context Packs `pack`/`pack_get`/`packs`) and tag `pack:<slug>` in subagent briefs to share scope without redundant re-reads.\n\
-  - Verbose CLI builds/tests/logs/JSON: wrap with `ctx diag -- <cmd>` to deduplicate compiler/test/syslog noise and compact large JSON.\n\
-- Reuse `[RAM-Ctx Startup]` when provided. Finish directly from grouped search hits or exact symbols (`Mod#Sym`, `doc.md#Heading`, `cfg.json#a.b`) when sufficient; in Antigravity swarm workers without MCP use the `ctx` CLI directly. For workspace search, use `ctx_search` (`ctx search` without MCP) instead of shell `grep`/`rg`/`find`; reserve shell `grep` for files outside the workspace root (`~/.codex/`, `/tmp/`, logs). Never slice files in `100-400` line shell loops (`sed`/`head`/`nl`), run ad-hoc `python3 -c` file/conflict scans, or re-read unchanged files already in context.\n\
-<!-- END AGENT_CTX GLOBAL RULES -->";
+const GLOBAL_RULES_SNIPPET: &str = r#"<!-- BEGIN AGENT_CTX GLOBAL RULES -->
+## In-RAM Context Broker (`ctx` / MCP `agent_ctx`)
+
+Reuse `[RAM-Ctx Startup]` and `pack:<slug>` when supplied. Batch related searches or symbols in one call. For code files of 350+ lines, read the relevant symbols or narrow ranges first. Check callers with `ctx_impact` (CLI `ctx impact`) before authorized edits.
+
+- The Antigravity coordinator calls exposed MCP tools directly, e.g. `mcp_agent_ctx_ctx_search({"q":["Mod:pat"]})`. Use `call_mcp_tool` for lazy tools or the `ctx` CLI if MCP is unavailable.
+- Antigravity swarm workers use the `ctx` CLI. Batch symbols in one command, e.g. `ctx sym 'File#First' 'File#Second'`. Send independent heavy commands of different kinds in separate parallel `run_command` calls.
+- In Codex and Claude, use the `agent_ctx` tools exposed by the host, or the `ctx` CLI when MCP is unavailable.
+<!-- END AGENT_CTX GLOBAL RULES -->"#;
 
 pub const AGY_CORE_EAGER_TOOLS: &[&str] = &[
     "ctx_search",

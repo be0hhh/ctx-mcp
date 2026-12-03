@@ -2,7 +2,7 @@
 //! workspace memo capsule generation for subagent/worker launches.
 
 use super::{
-    is_internal_ide_path, AGY_LAZY_MCP_SIGNATURES, AGY_WORKER_STARTUP_DIGEST, STARTUP_BUDGET_BYTES,
+    is_internal_ide_path, AGY_MCP_STARTUP_DIGEST, AGY_WORKER_STARTUP_DIGEST, STARTUP_BUDGET_BYTES,
     SUBAGENT_STARTUP_DIGEST,
 };
 use crate::base::json::{self, Json};
@@ -721,15 +721,11 @@ pub(super) fn prewarm_and_build_startup_capsule(
     // to maximize LLM KV-cache prefix hits across parallel workers.
     let mut msg = String::with_capacity(2048);
     msg.push_str("[RAM-Ctx Startup] ");
-    match channel {
-        StartupChannel::AgyWorker => msg.push_str(AGY_WORKER_STARTUP_DIGEST),
-        StartupChannel::AgyMcp => {
-            msg.push_str(SUBAGENT_STARTUP_DIGEST);
-            msg.push(' ');
-            msg.push_str(AGY_LAZY_MCP_SIGNATURES);
-        }
-        StartupChannel::Generic => msg.push_str(SUBAGENT_STARTUP_DIGEST),
-    }
+    msg.push_str(match channel {
+        StartupChannel::AgyWorker => AGY_WORKER_STARTUP_DIGEST,
+        StartupChannel::AgyMcp => AGY_MCP_STARTUP_DIGEST,
+        StartupChannel::Generic => SUBAGENT_STARTUP_DIGEST,
+    });
 
     if let Some(root) = ws_root {
         let shared_key = shared_repo_key(root);

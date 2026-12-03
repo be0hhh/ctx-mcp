@@ -169,7 +169,8 @@ pub fn op_read_for_host(
         };
 
         let mut delta_hit: Option<DeltaHit> = None;
-        if !force {
+        let need_edit_anchors = hashes && slice.is_some();
+        if !force && !need_edit_anchors {
             if let Some(sk) = session_key {
                 let (rs, re) = match slice {
                     Some((s, e)) => (Some(s), Some(e)),

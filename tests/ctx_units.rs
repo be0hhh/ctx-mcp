@@ -2,10 +2,10 @@
 
 use ctx::base::json::{self, Json};
 use ctx::base::simd::{
-    decimal_digits, fast_hash64, line_slice_at, push_i64, scan_source_bytes,
+    decimal_digits, fast_hash64, line_hash3, line_slice_at, push_i64, scan_source_bytes,
     search_lines_literals, trigram_bloom64_ascii_lower, ScanError,
 };
-use ctx::engine::{op_elf_audit, op_read_for_host};
+use ctx::engine::{op_elf_audit, op_read_for_host, op_symbols};
 use ctx::parser::{extract_symbols, SymbolKind};
 use ctx::rpc::{execute_request, BrokerService};
 use ctx::store::{now_ms, RamStore};
@@ -30,6 +30,162 @@ fn rendered_line_numbers(text: &str) -> Vec<usize> {
     text.lines()
         .filter_map(|line| line.split_once(':')?.0.parse().ok())
         .collect()
+}
+
+#[test]
+fn ctx_regression_ranged_hashes_return_all_anchors_after_plain_reads_and_edits() {
+    let dir = unique_temp_dir("ranged-hashes");
+    let svc = BrokerService::new_ephemeral_inproc(dir.join("snapshot.bin"));
+    svc.allowlist.register_hint(&dir, true).unwrap();
+    let mut failures = Vec::new();
+
+    for (session, prior_spec, edit) in [
+        ("whole-unchanged", "Sample.rs", false),
+        ("span-unchanged", "Sample.rs:6-34", false),
+        ("whole-edited", "Sample.rs", true),
+        ("span-edited", "Sample.rs:6-34", true),
+    ] {
+        let mut lines: Vec<_> = (1..=40)
+            .map(|n| format!("const ROW_{n:02}: usize = {n}; // fixture row {n:02}"))
+            .collect();
+        let path = dir.join("Sample.rs");
+        fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        let prior = op_read_for_host(
+            &svc, &[prior_spec.into()], 4096, false, Some(session), Some(&dir), None, false,
+        )
+        .unwrap();
+        assert!(prior.contains(&format!("17: {}", lines[16])), "{prior}");
+        if edit {
+            lines[16] = "const ROW_17: usize = 17001; // changed fixture row".into();
+            fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        }
+
+        let expected: Vec<_> = (8..=29)
+            .map(|n| {
+                let line = &lines[n - 1];
+                let hash = line_hash3(line);
+                format!("{n}:{}| {line}", std::str::from_utf8(&hash).unwrap())
+            })
+            .collect();
+        let has_all_anchors = |body: &str| {
+            body.lines()
+                .filter(|line| line.as_bytes().first().is_some_and(u8::is_ascii_digit))
+                .eq(expected.iter().map(String::as_str))
+        };
+        let read = |force| {
+            op_read_for_host(
+                &svc, &["Sample.rs:8-29".into()], 4096, force, Some(session), Some(&dir), None, true,
+            )
+            .unwrap()
+        };
+        let first = read(false);
+        // Replay the forced retry only when needed so an unchanged engine can also report its cost.
+        let retry = (!has_all_anchors(&first)).then(|| read(true));
+        if let Some(retry_body) = &retry {
+            assert!(has_all_anchors(retry_body), "{session}: {retry_body}");
+        }
+        let (calls, retry_bytes) = retry.as_ref().map_or((1, 0), |body| (2, body.len()));
+        println!(
+            "anchors {session}: calls={calls} first_bytes={} retry_bytes={retry_bytes} total_bytes={}",
+            first.len(), first.len() + retry_bytes,
+        );
+        if retry.is_some() {
+            failures.push((session, first));
+        }
+    }
+
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(failures.is_empty(), "first ranged read lacked anchors: {failures:#?}");
+}
+
+#[test]
+fn ctx_regression_compacted_symbols_leave_hidden_source_rows_readable() {
+    let dir = unique_temp_dir("compacted-symbols");
+    let svc = BrokerService::new_ephemeral_inproc(dir.join("snapshot.bin"));
+    svc.allowlist.register_hint(&dir, true).unwrap();
+    let mut failures = Vec::new();
+
+    for (file, heading, hidden, visible) in [
+        ("Guide.md", "# Section", "  <!-- concealed markdown -->", "Visible prose."),
+        ("Settings.toml", "[Section]", "  # concealed TOML", "enabled = true"),
+    ] {
+        fs::write(dir.join(file), format!("{heading}\n{hidden}\n{visible}\n")).unwrap();
+        let compact = op_symbols(
+            &svc, &[format!("{file}#Section")], 4096, false, Some(file), Some(&dir), false,
+        )
+        .unwrap();
+        assert!(compact.contains(&format!("3: {visible}")), "{compact}");
+        assert!(!compact.contains(hidden.trim()), "{compact}");
+
+        let raw = op_read_for_host(
+            &svc, &[format!("{file}:2-2")], 4096, false, Some(file), Some(&dir), None, false,
+        )
+        .unwrap();
+        let expected = format!("2: {hidden}");
+        println!("compacted {file}: symbol_bytes={} raw_read_bytes={}", compact.len(), raw.len());
+        if !raw.lines().any(|line| line == expected) {
+            failures.push((file, raw));
+        }
+    }
+
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(failures.is_empty(), "raw source lines were not returned: {failures:#?}");
+}
+
+#[test]
+fn ctx_regression_symbol_misses_share_outlines_without_crowding_out_exact_hits() {
+    let dir = unique_temp_dir("batch-symbol-misses");
+    let svc = BrokerService::new_ephemeral_inproc(dir.join("snapshot.bin"));
+    svc.allowlist.register_hint(&dir, true).unwrap();
+    for (file, prefix) in [("Primary.rs", "primary"), ("Other.rs", "other")] {
+        let mut source: String = (1..=8)
+            .map(|n| format!("fn {prefix}_outline_marker_{n:02}() {{}}\n"))
+            .collect();
+        if file == "Primary.rs" {
+            source.push_str("fn selected_symbol() -> u8 {\n    73\n}\n");
+        }
+        fs::write(dir.join(file), source).unwrap();
+    }
+    #[cfg(unix)]
+    let primary_alias = {
+        std::os::unix::fs::symlink("Primary.rs", dir.join("Alias.rs")).unwrap();
+        "Alias.rs"
+    };
+    #[cfg(not(unix))]
+    let primary_alias = "./Primary.rs";
+
+    let misses = [
+        ("Primary.rs", "Primary.rs", "missing_open"),
+        (primary_alias, "Primary.rs", "missing_close"),
+        ("./Primary.rs", "Primary.rs", "missing_send"),
+        ("Other.rs", "Other.rs", "missing_get"),
+        ("./Other.rs", "Other.rs", "missing_set"),
+    ];
+    let mut requests: Vec<_> = misses.iter().map(|(path, _, query)| format!("{path}#{query}")).collect();
+    requests.push("Primary.rs#selected_symbol".into());
+    let responses = [4096, 1400].map(|budget| {
+        let body = op_symbols(&svc, &requests, budget, false, None, Some(&dir), false).unwrap();
+        let exact_body = body.contains("10:     73");
+        println!(
+            "symbol misses: budget={budget} bytes={} outlines={} exact_body={exact_body}",
+            body.len(), body.matches("Available:").count(),
+        );
+        (budget, body, exact_body)
+    });
+    fs::remove_dir_all(&dir).unwrap();
+
+    for (budget, body, exact_body) in responses {
+        assert!(body.len() <= budget && exact_body, "{body}");
+        for (_, file, query) in misses {
+            assert!(body.contains(&format!("{file}#{query} [NOT FOUND]")), "{body}");
+        }
+        let available: Vec<_> = body.lines().filter(|line| line.starts_with("Available:")).collect();
+        assert_eq!(available.len(), 2, "{body}");
+        for (file, marker) in [("Primary.rs", "primary_outline_marker_01"), ("Other.rs", "other_outline_marker_01")] {
+            let prefix = format!("Available: {file} (");
+            assert!(available.iter().any(|line| line.starts_with(&prefix) && line.contains(marker)), "{body}");
+        }
+    }
 }
 
 #[test]

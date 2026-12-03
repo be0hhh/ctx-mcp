@@ -5,6 +5,7 @@ use crate::base::simd::{decimal_digits, line_hash3, push_usize};
 use crate::parser::{SymbolKind, SymbolSpan};
 use crate::rpc::BrokerService;
 use crate::store::{is_multimodal_or_binary_ext, resolve_input_path, RamStore};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const COMPACT_SYMBOL_MAX_LINES: usize = 48;
@@ -257,6 +258,8 @@ pub fn op_symbols_with_options(
     let limit = budget - cap_note.len();
     let mut out = String::new();
     let mut any_ok = false;
+    let mut outlined_misses = HashSet::new();
+    let mut miss_outlines = String::new();
 
     for req in requests {
         if out.len() >= limit {
@@ -356,11 +359,15 @@ pub fn op_symbols_with_options(
                     .collect();
 
                 if raw_matches.is_empty() {
-                    let avail = RamStore::format_outline_compact(&entry, 15);
                     out.push_str(&format!(
-                        "=== {}#{} [NOT FOUND] ===\nAvailable: {}\n\n",
-                        entry.rel_path, sym_query.trim(), avail
+                        "=== {}#{} [NOT FOUND] ===\n", entry.rel_path, sym_query.trim()
                     ));
+                    // Keep the response budget available for requested bodies and miss identities.
+                    if miss_outlines.len() <= limit && outlined_misses.insert(canon) {
+                        miss_outlines.push_str("Available: ");
+                        miss_outlines.push_str(&RamStore::format_outline_compact(&entry, 15));
+                        miss_outlines.push_str("\n\n");
+                    }
                     continue;
                 }
 
@@ -463,7 +470,9 @@ pub fn op_symbols_with_options(
                         out.push_str(&header(last));
                         out.push_str(&body);
                         out.push('\n');
-                        spans_to_record.push((s, last));
+                        if !compact_doc {
+                            spans_to_record.push((s, last));
+                        }
                     }
                     if actual_end != Some(requested_end) {
                         out.push_str(cap_note);
@@ -520,6 +529,9 @@ pub fn op_symbols_with_options(
         if out.len() >= budget {
             break;
         }
+    }
+    if out.len() <= limit {
+        out.push_str(&miss_outlines);
     }
     if out.len() > limit {
         let mut end = limit;

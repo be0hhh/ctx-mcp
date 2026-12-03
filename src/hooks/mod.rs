@@ -36,11 +36,11 @@ const AGY_WIDEN_MAX_LINES: usize = 300;
 const AGY_WIDEN_MAX_BYTES: u32 = 16_384;
 const STARTUP_BUDGET_BYTES: usize = 4_000;
 
-const SUBAGENT_STARTUP_DIGEST: &str = "CTX-first & symbol-first: ctx_search (`q`: 1-6 `Mod:pat`), ctx_inspect (dirs), ctx_symbols (prefer for >=350L code files; full body or `compact=true` <=48L), ctx_impact (callers/tests before edits), ctx_read (slices or <=1MiB in Codex/CLI), ctx_git (diff/status/log/show), ctx_edit, ctx_memo (memos/changes/packs). Finish from search/symbols when sufficient.";
+const SUBAGENT_STARTUP_DIGEST: &str = "Use the supplied packs and outlines. Batch related `ctx_search` queries or `ctx_symbols` requests. Use `ctx_impact` before authorized edits. Use the `ctx` CLI when MCP is unavailable.";
 
-const AGY_LAZY_MCP_SIGNATURES: &str = "In Antigravity: call the 8 eager mcp_agent_ctx_* tools directly (`ctx_search`, `ctx_inspect`, `ctx_read`, `ctx_symbols`, `ctx_impact`, `ctx_memo`, `ctx_git`, `ctx_edit`); use `call_mcp_tool` only for lazy tools (`ctx_outline`, `ctx_elf_audit`, `ctx_capsule`). For >=350L code files use `ctx_symbols` first; in swarm workers without MCP use CLI `ctx search|inspect|sym|impact|read|git|edit|memo|diag` directly.";
+const AGY_MCP_STARTUP_DIGEST: &str = "Use the supplied packs and outlines. Call exposed `mcp_agent_ctx_*` tools directly and `call_mcp_tool` for lazy tools. Batch related queries or symbols and use `ctx_impact` before authorized edits.";
 
-const AGY_WORKER_STARTUP_DIGEST: &str = "CTX CLI-first & symbol-first (swarm workers have no MCP): use `ctx search -q 'Mod:pat'` (1-6 queries, 12-14 KiB batch), `ctx inspect <dirs>`, `ctx sym 'Mod#Sym'` (prefer for >=350L code files), `ctx impact 'Mod#Sym'`, `ctx read <path[:s-e]>`, `ctx git diff|status|log|show`, `ctx edit`, `ctx memo put|list|pack|pack-get|changes`, `ctx diag -- <cmd>`. Finish from search/symbols when sufficient.";
+const AGY_WORKER_STARTUP_DIGEST: &str = "Use the supplied packs and outlines. Start with `ctx search` or `ctx inspect` as needed. Batch symbols in one command, e.g. `ctx sym 'File#First' 'File#Second'`. Send independent heavy commands of different kinds in separate parallel `run_command` calls. Use `ctx impact` before authorized edits.";
 
 #[inline]
 fn capsule_auto_stage_enabled() -> bool {

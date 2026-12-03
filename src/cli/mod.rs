@@ -50,7 +50,7 @@ pub(super) fn cli_session_fields(explicit_session: Option<&str>) -> Vec<(&'stati
 const READ_USAGE: &str = "Usage: ctx read <path[:start-end|s1-e1,s2-e2]> [...] [options]\n\
 Options:\n\
   --force, -f           Bypass session dedup and delta output\n\
-  --hashes              Prefix lines with 3-char edit hash anchors\n\
+  --hashes              Add edit anchors. Explicit ranges bypass session dedup and delta\n\
   --max-bytes <n>       Max output bytes (AGY CLI hard-clamped at 9200)\n\
   --session <id>        Session identifier\n\
   -h, --help            Show this help";
