@@ -59,3 +59,28 @@ jobs:
           "$BIN" doctor
           "$BIN" uninstall
           rm -rf "$TMP_HOME"
+      - name: Upgrade the published macOS v2.5.0 client
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          root=$(mktemp -d /tmp/ctx-upgrade.XXXXXXXX)
+          trap 'rm -rf "$root"' EXIT
+          export AGENT_CTX_HOME="$root" AGENT_CTX_RUNTIME_DIR="$root/rt" AGENT_CTX_SNAPSHOT_PATH="$root/snapshot"
+          bin="$root/.local/bin/ctx"
+          mkdir -p "$(dirname "$bin")"
+          arch=$(uname -m)
+          case "$arch" in
+            arm64) digest=201e04c6fc04f28ed4a4d9d044f992c6cc72d6ef1ed7a73863ca4fc99b52dff5 ;;
+            x86_64) digest=5374bd88e74c4554143920adc8ae124d261df9f8557aead5d295526dbd1c8347 ;;
+            *) exit 1 ;;
+          esac
+          curl -fsSL --retry 3 "https://github.com/be0hhh/ctx-mcp/releases/download/v2.5.0/ctx-macos-$arch" -o "$bin"
+          echo "$digest  $bin" | shasum -a 256 --check
+          chmod +x "$bin"
+          test "$("$bin" --version)" = 'ctx 2.5.0 (upstream)'
+          result=$("$bin" update)
+          echo "$result"
+          tag=$(sed -nE 's/^ctx update: upgraded v2\.5\.0 -> v([0-9]+\.[0-9]+\.[0-9]+) at .*/\1/p' <<< "$result")
+          test -n "$tag"
+          test "$("$bin" --version)" = "ctx $tag (upstream)"
+          "$bin" mcp --protocol-check

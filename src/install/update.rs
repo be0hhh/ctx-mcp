@@ -22,12 +22,12 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-pub const CURRENT_VERSION: &str = "2.5.9";
+pub const CURRENT_VERSION: &str = "2.5.10";
 const RELEASES_LATEST_URL: &str = "https://api.github.com/repos/be0hhh/ctx-mcp/releases/latest";
 const DEFAULT_RELEASE_URL: &str = "https://github.com/be0hhh/ctx-mcp/releases/latest";
 const DEFAULT_UPDATE_TTL_SECS: u64 = 1_800; // 30 min (conditional HTTP ETag 304 = 0 GitHub rate-limit cost)
 const FAILED_TAG_BACKOFF_MS: u64 = 21_600_000; // 6 hours backoff after a failed auto-upgrade attempt
-const UPDATE_LOCK_STALE_SECS: u64 = 120;
+const UPDATE_LOCK_STALE_SECS: u64 = 300; // Includes curl timeouts, Windows PowerShell retries and staged checks.
 const MAX_NOTIFIED_SESSIONS: usize = 512;
 const MAX_SUMMARY_CHARS: usize = 180;
 const MAX_ETAG_CHARS: usize = 128;
@@ -65,6 +65,7 @@ impl AutoUpdatePolicy {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct UpdateState {
     checked_at_ms: u64,
+    check_failed: bool,
     latest_tag: String,
     release_name: String,
     summary: String,
@@ -75,6 +76,22 @@ struct UpdateState {
     auto_upgraded_from: String,
     auto_upgraded_to: String,
     auto_upgraded_at_ms: u64,
+}
+
+impl UpdateState {
+    fn check_is_fresh(&self, now: u64, ttl_ms: u64) -> bool {
+        self.checked_at_ms > 0 && now.saturating_sub(self.checked_at_ms) < ttl_ms
+    }
+
+    fn mark_checked(&mut self, failed: bool) {
+        self.checked_at_ms = now_ms();
+        self.check_failed = failed;
+    }
+
+    fn auto_candidate(&self, policy: AutoUpdatePolicy, current: &str) -> bool {
+        should_auto_apply(policy, &self.latest_tag, current)
+            && !is_failed_tag_backed_off(self, &self.latest_tag, now_ms())
+    }
 }
 
 const SHA256_H0: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
@@ -238,6 +255,7 @@ fn read_state_from(path: &Path) -> Option<UpdateState> {
     let p = json::parse(&fs::read_to_string(path).ok()?).ok()?;
     Some(UpdateState {
         checked_at_ms: p.get_i64("checked_at_ms").filter(|&v| v >= 0).map_or(0, |v| v as u64),
+        check_failed: p.get_bool("check_failed").unwrap_or(false),
         latest_tag: p.get_str("latest_tag").unwrap_or("").into(),
         release_name: p.get_str("release_name").unwrap_or("").into(),
         summary: p.get_str("summary").unwrap_or("").into(),
@@ -254,6 +272,7 @@ fn read_state_from(path: &Path) -> Option<UpdateState> {
 fn write_state_to(path: &Path, s: &UpdateState) -> Result<(), String> {
     let body = Json::obj(vec![
         ("checked_at_ms", Json::Int(s.checked_at_ms as i64)),
+        ("check_failed", Json::Bool(s.check_failed)),
         ("latest_tag", Json::Str(s.latest_tag.clone())),
         ("release_name", Json::Str(s.release_name.clone())),
         ("summary", Json::Str(s.summary.clone())),
@@ -397,13 +416,14 @@ fn http_fetch(url: &str, timeout_secs: &str, github_json: bool, out_file: Option
     curl_res.map_err(|e| format!("curl fetch failed: {e}"))
 }
 
+type ReleaseAssets = Vec<(String, String)>;
 enum ReleaseFetch {
     NotModified,
     RateLimited,
-    Updated(UpdateState, Vec<(String, String)>),
+    Updated(UpdateState, ReleaseAssets),
 }
 
-fn parse_release_payload(raw: &[u8], etag: String, prev: Option<&UpdateState>) -> Result<(UpdateState, Vec<(String, String)>), String> {
+fn parse_release_payload(raw: &[u8], etag: String, prev: Option<&UpdateState>) -> Result<(UpdateState, ReleaseAssets), String> {
     let parsed = json::parse(std::str::from_utf8(raw).map_err(|_| "release response is not UTF-8")?)
         .map_err(|e| format!("invalid release JSON: {e}"))?;
     let tag_name = parsed.get_str("tag_name").map(str::trim).filter(|s| !s.is_empty())
@@ -415,20 +435,20 @@ fn parse_release_payload(raw: &[u8], etag: String, prev: Option<&UpdateState>) -
         arr.iter().filter_map(|i| Some((i.get_str("name")?.to_string(), i.get_str("browser_download_url")?.to_string()))).collect()
     }).unwrap_or_default();
     let mut state = prev.cloned().unwrap_or_default();
-    state.checked_at_ms = now_ms();
+    state.mark_checked(false);
     state.latest_tag = tag_name;
     state.release_name = release_name;
     state.summary = summary;
     state.html_url = html_url;
-    if !etag.is_empty() { state.etag = etag; }
+    state.etag = etag;
     Ok((state, assets))
 }
 
-fn fetch_latest_release_conditional(timeout_secs: &str, prev: Option<&UpdateState>) -> Result<ReleaseFetch, String> {
+fn fetch_latest_release(timeout_secs: &str, prev: Option<&UpdateState>, use_etag: bool) -> Result<ReleaseFetch, String> {
     let hdr_path = std::env::temp_dir().join(format!("ctx-upd-hdr-{}-{}.tmp", std::process::id(), now_ms()));
     let mut cmd = crate::base::platform::hidden_command(crate::base::platform::resolve_tool("curl"));
     cmd.args(["-sSL", "--max-time", timeout_secs, "-H", "User-Agent: ctx-mcp", "-H", "Accept: application/vnd.github+json"]);
-    if let Some(etag) = prev.map(|s| s.etag.as_str()).filter(|e| !e.is_empty()) {
+    if let Some(etag) = prev.map(|s| s.etag.as_str()).filter(|e| use_etag && !e.is_empty()) {
         cmd.args(["-H", &format!("If-None-Match: {etag}")]);
     }
     cmd.arg("-D").arg(&hdr_path).args(["-w", "\n%{http_code}", "--", RELEASES_LATEST_URL]);
@@ -466,7 +486,7 @@ fn fetch_latest_release_conditional(timeout_secs: &str, prev: Option<&UpdateStat
     }
 }
 
-fn fetch_latest_release_unconditional(timeout_secs: &str, prev: Option<&UpdateState>) -> Result<(UpdateState, Vec<(String, String)>), String> {
+fn fetch_latest_release_unconditional(timeout_secs: &str, prev: Option<&UpdateState>) -> Result<(UpdateState, ReleaseAssets), String> {
     let raw = http_fetch(RELEASES_LATEST_URL, timeout_secs, true, None)?;
     parse_release_payload(&raw, String::new(), prev)
 }
@@ -542,21 +562,10 @@ pub fn maybe_spawn_background_update_check() {
     if update_check_disabled() { return; }
     let path = state_file_path();
     let prev = read_state_from(&path);
-    if let Some(ref st) = prev {
-        if st.checked_at_ms > 0 && now_ms().saturating_sub(st.checked_at_ms) < update_ttl_ms() { return; }
-    }
+    if prev.as_ref().is_some_and(|st| st.check_is_fresh(now_ms(), update_ttl_ms())) { return; }
     if BG_CHECK_STARTED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() { return; }
     let _ = std::thread::Builder::new().name("ctx-update-chk".into()).spawn(move || {
-        match fetch_latest_release_conditional("3", prev.as_ref()) {
-            Ok(ReleaseFetch::Updated(state, _)) => { let _ = write_state_to(&path, &state); }
-            Ok(ReleaseFetch::NotModified | ReleaseFetch::RateLimited) => {
-                if let Some(mut st) = prev {
-                    st.checked_at_ms = now_ms();
-                    let _ = write_state_to(&path, &st);
-                }
-            }
-            Err(_) => {}
-        }
+        let _ = check_release_metadata(&path, prev.as_ref(), "3");
     });
 }
 
@@ -568,70 +577,54 @@ fn should_auto_apply(policy: AutoUpdatePolicy, latest_tag: &str, current: &str) 
     }
 }
 
+/// Decide whether this tick needs metadata, and admit assets only for the release actually returned.
+fn daemon_release(
+    mut state: UpdateState,
+    ttl_ms: u64,
+    can_install: impl Fn(&UpdateState) -> bool,
+    fetch: impl FnOnce(&UpdateState, bool) -> Result<ReleaseFetch, String>,
+) -> Option<(UpdateState, Option<ReleaseAssets>)> {
+    let fresh = state.check_is_fresh(now_ms(), ttl_ms);
+    if fresh && state.check_failed { return None; }
+    let known_candidate = can_install(&state);
+    if fresh && !known_candidate { return None; }
+
+    // Assets are absent from the on-disk cache. Skip If-None-Match when we already need them.
+    match fetch(&state, !known_candidate) {
+        Ok(ReleaseFetch::Updated(found, assets)) => {
+            let allowed = can_install(&found);
+            Some((found, allowed.then_some(assets)))
+        }
+        reply => {
+            state.mark_checked(!matches!(reply, Ok(ReleaseFetch::NotModified)) || known_candidate);
+            Some((state, None))
+        }
+    }
+}
 /// Periodic housekeeping tick run by `ctx daemon`'s 30s background thread.
 /// Returns `true` when `~/.local/bin/ctx` is now newer than `CURRENT_VERSION` and the
 /// daemon should gracefully save its snapshot and exit so the next RPC spawns the new binary.
 pub fn daemon_housekeeping_update_tick() -> bool {
     if update_check_disabled() { return false; }
-    if let Ok(home) = effective_home_dir() {
-        let stamp = version_stamp_for_bin(&target_ctx_bin(&home));
-        if let Some(disk_ver) = read_installed_version_from(&stamp) {
-            if is_newer_version(&disk_ver, CURRENT_VERSION) {
-                return true;
-            }
-        }
+    let Some(_lock) = try_acquire_update_lock(&lock_file_path()) else { return false; };
+    let dest = effective_home_dir().ok().map(|home| target_ctx_bin(&home));
+    if let Some(disk_ver) = dest.as_deref().and_then(|bin| read_installed_version_from(&version_stamp_for_bin(bin))) {
+        if is_newer_version(&disk_ver, CURRENT_VERSION) { return true; }
     }
     let path = state_file_path();
-    let prev = read_state_from(&path);
-    let now = now_ms();
-    if let Some(ref st) = prev {
-        if st.checked_at_ms > 0 && now.saturating_sub(st.checked_at_ms) < update_ttl_ms() {
-            return false;
-        }
-    }
-    let Some(_lock) = try_acquire_update_lock(&lock_file_path()) else { return false; };
-    let (mut state, assets) = match fetch_latest_release_conditional("4", prev.as_ref()) {
-        Ok(ReleaseFetch::Updated(st, assets)) => (st, Some(assets)),
-        Ok(ReleaseFetch::NotModified) => {
-            if let Some(mut st) = prev {
-                st.checked_at_ms = now_ms();
-                let _ = write_state_to(&path, &st);
-                (st, None)
-            } else {
-                return false;
-            }
-        }
-        Ok(ReleaseFetch::RateLimited) => {
-            if let Some(mut st) = prev {
-                st.checked_at_ms = now_ms();
-                let _ = write_state_to(&path, &st);
-            }
-            return false;
-        }
-        Err(_) => return false,
+    let can_install = |st: &UpdateState| {
+        st.auto_candidate(current_auto_update_policy().0, CURRENT_VERSION)
+            && dest.as_deref().is_some_and(is_managed_target_binary)
     };
-    let _ = write_state_to(&path, &state);
-
-    let (policy, _) = current_auto_update_policy();
-    if !should_auto_apply(policy, &state.latest_tag, CURRENT_VERSION) {
+    let Some((mut state, assets)) = daemon_release(
+        read_state_from(&path).unwrap_or_default(), update_ttl_ms(), can_install,
+        |st, use_etag| fetch_latest_release("4", Some(st), use_etag),
+    ) else { return false; };
+    let (Some(dest), Some(assets)) = (dest, assets) else {
+        let _ = write_state_to(&path, &state);
         return false;
-    }
-    if is_failed_tag_backed_off(&state, &state.latest_tag, now_ms()) {
-        return false;
-    }
-    let Ok(home) = effective_home_dir() else { return false; };
-    let dest = target_ctx_bin(&home);
-    if !is_managed_target_binary(&dest) {
-        return false;
-    }
-    let asset_list = match assets {
-        Some(a) if !a.is_empty() => a,
-        _ => match fetch_latest_release_unconditional("8", Some(&state)) {
-            Ok((fresh_st, a)) => { state = fresh_st; a }
-            Err(_) => return false,
-        },
     };
-    match download_verify_and_install(&dest, &state.latest_tag, &asset_list, false) {
+    match download_verify_and_install(&dest, &state.latest_tag, &assets, false) {
         Ok(()) => {
             state.auto_upgraded_from = CURRENT_VERSION.to_string();
             state.auto_upgraded_to = state.latest_tag.clone();
@@ -717,11 +710,15 @@ pub fn pending_update_notice_once(session_key: &str) -> Option<String> {
 
 /// Cached update status for `ctx status`, `ctx doctor`, and `ctx://status` (zero network).
 pub fn update_status_json() -> Json {
+    update_status_from(read_state_from(&state_file_path()))
+}
+
+fn update_status_from(snapshot: Option<UpdateState>) -> Json {
     let flavor = ext::policy().build_flavor();
     let (auto_pol, auto_src) = current_auto_update_policy();
     let stamp = effective_home_dir().ok().map(|h| version_stamp_for_bin(&target_ctx_bin(&h)));
     let installed = effective_installed_version(CURRENT_VERSION, stamp.as_deref());
-    let (latest, avail, summary, url, checked, etag_present, upgraded_to) = match read_state_from(&state_file_path()) {
+    let (latest, avail, summary, url, checked, etag_present, upgraded_to) = match snapshot {
         Some(s) => {
             let avail = is_newer_version(&s.latest_tag, &installed);
             let tag = if s.latest_tag.is_empty() { Json::Null } else { Json::Str(s.latest_tag) };
@@ -879,42 +876,37 @@ fn run_upstream_update(force: bool) -> Result<String, String> {
     Ok(format!("ctx update: upgraded v{installed} -> {} at {} (SHA-256 & protocol-check verified; daemon hot-swap ready)", state.latest_tag, dest.display()))
 }
 
+fn check_release_metadata(path: &Path, prev: Option<&UpdateState>, timeout: &str) -> Result<UpdateState, String> {
+    let mut state = prev.cloned().unwrap_or_default();
+    let result = match fetch_latest_release(timeout, prev, true) {
+        Ok(ReleaseFetch::Updated(found, _)) => { state = found; Ok(()) }
+        Ok(ReleaseFetch::NotModified) if !state.latest_tag.is_empty() => Ok(()),
+        Ok(ReleaseFetch::NotModified) => fetch_latest_release_unconditional(timeout, prev).map(|(found, _)| state = found),
+        Ok(ReleaseFetch::RateLimited) => Err("GitHub API rate-limited (retry later)".to_string()),
+        Err(e) => Err(e),
+    };
+    state.mark_checked(result.is_err());
+    // The process can exit during HTTP. Take the install lock only to commit an unchanged snapshot.
+    if let Some(_lock) = try_acquire_update_lock(&lock_file_path()) {
+        if read_state_from(path).as_ref() == prev {
+            let _ = write_state_to(path, &state);
+        }
+    }
+    result.map(|()| state)
+}
+
 fn run_update_check(flavor: &str, hint: Option<&str>, as_json: bool) -> i32 {
     let path = state_file_path();
     let prev = read_state_from(&path);
-    match fetch_latest_release_conditional("5", prev.as_ref()) {
-        Ok(ReleaseFetch::Updated(st, _)) => {
-            let _ = write_state_to(&path, &st);
-            print_update_check_result(&st, flavor, hint, as_json);
-            0
-        }
-        Ok(ReleaseFetch::NotModified) => {
-            if let Some(mut st) = prev {
-                st.checked_at_ms = now_ms();
-                let _ = write_state_to(&path, &st);
-                print_update_check_result(&st, flavor, hint, as_json);
-                return 0;
-            }
-            match fetch_latest_release_unconditional("5", None) {
-                Ok((st, _)) => {
-                    let _ = write_state_to(&path, &st);
-                    print_update_check_result(&st, flavor, hint, as_json);
-                    0
-                }
-                Err(e) => { eprintln!("ctx update --check error: {e}"); 1 }
-            }
-        }
-        Ok(ReleaseFetch::RateLimited) => {
-            eprintln!("ctx update --check error: GitHub API rate-limited (retry later)");
-            1
-        }
+    match check_release_metadata(&path, prev.as_ref(), "5") {
+        Ok(st) => { print_update_check_result(st, flavor, hint, as_json); 0 }
         Err(e) => { eprintln!("ctx update --check error: {e}"); 1 }
     }
 }
 
-fn print_update_check_result(st: &UpdateState, flavor: &str, hint: Option<&str>, as_json: bool) {
+fn print_update_check_result(st: UpdateState, flavor: &str, hint: Option<&str>, as_json: bool) {
     if as_json {
-        println!("{}", update_status_json().to_json_string());
+        println!("{}", update_status_from(Some(st)).to_json_string());
         return;
     }
     let stamp = effective_home_dir().ok().map(|h| version_stamp_for_bin(&target_ctx_bin(&h)));
@@ -926,7 +918,7 @@ fn print_update_check_result(st: &UpdateState, flavor: &str, hint: Option<&str>,
         st.latest_tag,
         is_newer_version(&st.latest_tag, &installed),
     );
-    if let Some(n) = format_update_notice(st, CURRENT_VERSION, &installed, flavor, hint) {
+    if let Some(n) = format_update_notice(&st, CURRENT_VERSION, &installed, flavor, hint) {
         println!("{n}");
     }
 }
@@ -999,10 +991,8 @@ pub fn run_update_cli(args: &[String]) -> i32 {
         UpdatePlan::CustomHint(hint) => {
             let path = state_file_path();
             let prev = read_state_from(&path);
-            if let Ok(ReleaseFetch::Updated(st, _)) = fetch_latest_release_conditional("4", prev.as_ref()) {
-                let _ = write_state_to(&path, &st);
-                println!("ctx update: upstream {} ({}): {}", st.latest_tag, st.html_url, st.summary);
-            } else if let Some(st) = prev.filter(|s| !s.latest_tag.is_empty()) {
+            let latest = check_release_metadata(&path, prev.as_ref(), "4").ok().or(prev);
+            if let Some(st) = latest.filter(|s| !s.latest_tag.is_empty()) {
                 println!("ctx update: upstream {} ({}): {}", st.latest_tag, st.html_url, st.summary);
             }
             println!("Local {flavor} build active (v{CURRENT_VERSION}) — upstream binary will not overwrite it.\nRebuild manually via {hint} (or `ctx update --rebuild`).");
@@ -1051,6 +1041,47 @@ mod tests {
         assert!(!should_auto_apply(AutoUpdatePolicy::Off, "v2.5.3", "2.5.2"));
     }
 
+    #[test]
+    fn daemon_rechecks_fresh_candidate_against_the_fetched_tag() {
+        let cached = UpdateState {
+            latest_tag: "v2.5.3".into(), checked_at_ms: now_ms(), etag: "cached".into(),
+            last_failed_tag: "v2.5.4".into(), last_failed_at_ms: now_ms(), ..Default::default()
+        };
+        let patch = |s: &UpdateState| s.auto_candidate(AutoUpdatePolicy::Patch, "2.5.2");
+        for (actual, install) in [("v2.5.3", true), ("v2.5.5", true), ("v2.6.0", false), ("v2.5.4", false), ("v2.5.1", false)] {
+            let (found, assets) = daemon_release(cached.clone(), 60_000, patch, |st, use_etag| {
+                assert!(!use_etag, "known candidate needs the assets in a 200 reply");
+                let payload = format!(r#"{{"tag_name":"{actual}","assets":[{{"name":"fixture","browser_download_url":"asset-url"}}]}}"#);
+                let (found, assets) = parse_release_payload(payload.as_bytes(), "new".into(), Some(st))?;
+                Ok(ReleaseFetch::Updated(found, assets))
+            }).expect("fetch assets on first tick, even within TTL");
+            assert_eq!(found.latest_tag, actual);
+            assert_eq!(found.etag, "new");
+            assert_eq!(assets.as_ref().map(Vec::len), install.then_some(1));
+        }
+    }
+
+    #[test]
+    fn daemon_respects_discovery_ttl_and_backs_off_release_errors() {
+        fn no_http(_: &UpdateState, _: bool) -> Result<ReleaseFetch, String> { panic!("unexpected HTTP") }
+        let mut cached = UpdateState { checked_at_ms: now_ms(), latest_tag: "v2.5.3".into(), ..Default::default() };
+        let off = |s: &UpdateState| s.auto_candidate(AutoUpdatePolicy::Off, "2.5.2");
+        let patch = |s: &UpdateState| s.auto_candidate(AutoUpdatePolicy::Patch, "2.5.2");
+        assert!(daemon_release(cached.clone(), 60_000, off, no_http).is_none());
+        for response in [Ok(ReleaseFetch::RateLimited), Err("offline".into())] {
+            let (delayed, assets) = daemon_release(cached.clone(), 60_000, patch, |_, _| response).unwrap();
+            assert!(assets.is_none());
+            assert!(daemon_release(delayed, 60_000, patch, no_http).is_none());
+        }
+        cached.last_failed_tag = cached.latest_tag.clone();
+        cached.last_failed_at_ms = now_ms();
+        assert!(daemon_release(cached.clone(), 60_000, patch, no_http).is_none());
+        let (checked, assets) = daemon_release(cached, 0, patch, |_, use_etag| {
+            assert!(use_etag, "normal discovery uses conditional requests");
+            Ok(ReleaseFetch::NotModified)
+        }).unwrap();
+        assert!(assets.is_none() && !checked.check_failed);
+    }
     #[test]
     fn auto_update_policy_precedence_and_custom_flavor_guard() {
         let dir = std::env::temp_dir().join(format!("ctx-upd-pol-{}", std::process::id()));

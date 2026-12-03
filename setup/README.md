@@ -58,8 +58,10 @@ ctx uninstall --all
 
 ### Automatic Update Behavior & Opt-Out
 
-- `ctx daemon` checks GitHub Releases every **30 minutes** (`AGENT_CTX_UPDATE_TTL_SECS`, default `1800`) using conditional HTTP `ETag` (`If-None-Match` → `304 Not Modified`, zero GitHub API rate-limit burn).
-- **Upstream builds** default to `auto=patch`: verified patch releases (`X.Y.Z`) are downloaded in the background, checked against `SHA256SUMS` (pure-Rust FIPS 180-4 SHA-256) and `<staged> --version` + `<staged> mcp --protocol-check`, atomically swapped (with `ctx.bak` backup), and handed off via graceful daemon exit so live agent sessions reconnect automatically on the next call. Minor/major releases (`2.6.0`, `3.0.0`) and prereleases are never auto-installed in `patch` mode.
+Upstream `v2.5.0` and `v2.5.1` show release notices. Run `ctx update` once to move those installations to a version with automatic patch installation (introduced in `v2.5.2`). On macOS, verify the installed copy with `~/.local/bin/ctx --version`. If `ctx --version` reports another version, use `type -a ctx` to locate the copy selected by your shell.
+
+- With the daemon running, CTX checks GitHub Releases every **30 minutes** by default (`AGENT_CTX_UPDATE_TTL_SECS=1800`). A background check can also discover a release. The daemon considers a known eligible patch on its next housekeeping tick.
+- Upstream installations default to `auto=patch`. The daemon downloads stable patch releases in the installed major/minor series, verifies `SHA256SUMS`, runs the candidate with `--version` and `mcp --protocol-check`, replaces the binary atomically and exits. The previous binary is saved as `ctx.bak`. Restart the MCP connection in an open agent session if it still reports the previous version or cannot reconnect.
 - **Custom flavors** (such as `ctx-cxet`) are never overwritten by upstream binaries (`auto=off` enforced; use `ctx update --rebuild` manually).
 - **Notices & opt-out:** MCP session update notices are strictly user-only advisories (agents are explicitly instructed not to run upgrades without user approval). Disable auto-install with `ctx update --auto off` (or `AGENT_CTX_AUTO_UPDATE=off`), or disable all release checks and notices completely with `AGENT_CTX_NO_UPDATE_CHECK=1`.
 

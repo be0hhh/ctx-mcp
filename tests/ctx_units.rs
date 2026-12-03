@@ -32,6 +32,84 @@ fn rendered_line_numbers(text: &str) -> Vec<usize> {
         .collect()
 }
 
+#[cfg(all(any(target_os = "macos", target_os = "linux"), any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[test]
+fn daemon_installs_a_just_discovered_patch_before_the_release_cache_expires() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let dir = unique_temp_dir("auto-update");
+    let bin_dir = dir.join(".local/bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let bin = bin_dir.join("ctx");
+    let original = env!("CARGO_BIN_EXE_ctx");
+    fs::copy(original, &bin).unwrap();
+    let (series, patch) = env!("CARGO_PKG_VERSION").rsplit_once('.').unwrap();
+    let version = format!("{series}.{}", patch.parse::<u32>().unwrap() + 1);
+    let tag = format!("v{version}");
+    let arch = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "arm64",
+        (_, arch) => arch,
+    };
+    let asset = format!("ctx-{}-{arch}", std::env::consts::OS);
+    let candidate = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'ctx {version} (upstream)'; else exec \"$CTX_TEST_ORIGINAL\" \"$@\"; fi\n");
+    fs::write(dir.join("candidate"), &candidate).unwrap();
+    let hash = ctx::install::update::sha256_hex(candidate.as_bytes());
+    fs::write(dir.join("sums"), format!("{hash}  {asset}\n")).unwrap();
+    fs::write(dir.join("release"), format!(r#"{{"tag_name":"{tag}","assets":[{{"name":"{asset}","browser_download_url":"https://fixture.invalid/candidate"}},{{"name":"SHA256SUMS","browser_download_url":"https://fixture.invalid/sums"}}]}}"#)).unwrap();
+    // Serve only these three fixture URLs. curl's conditional request also prints the HTTP code.
+    let curl = dir.join("curl");
+    fs::write(&curl, r#"#!/bin/sh
+set -eu
+status=0
+while [ "$1" != -- ]; do
+    case "$1" in -o) shift; output=$1 ;; -w) shift; status=1 ;; esac
+    shift
+done
+case "$2" in
+    https://api.github.com/repos/be0hhh/ctx-mcp/releases/latest) cat "$AGENT_CTX_HOME/release"; if [ "$status" = 1 ]; then printf '\n200'; fi ;;
+    https://fixture.invalid/sums) cat "$AGENT_CTX_HOME/sums" ;;
+    https://fixture.invalid/candidate) cp "$AGENT_CTX_HOME/candidate" "$output" ;;
+    *) exit 1 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+    let inherited = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(std::iter::once(dir.clone()).chain(std::env::split_paths(&inherited))).unwrap();
+    let ctx = || {
+        let mut cmd = Command::new(&bin);
+        cmd.current_dir(&dir).env("PATH", &path).env("AGENT_CTX_HOME", &dir)
+            .env("AGENT_CTX_RUNTIME_DIR", dir.join("rt")).env("AGENT_CTX_SNAPSHOT_PATH", dir.join("snapshot"))
+            .env("CTX_TEST_ORIGINAL", original).env("AGENT_CTX_UPDATE_TTL_SECS", "1800")
+            .env_remove("CI").env_remove("AGENT_CTX_INPROC").env_remove("AGENT_CTX_NO_UPDATE_CHECK").env_remove("AGENT_CTX_AUTO_UPDATE");
+        cmd
+    };
+    let check = ctx().args(["update", "--check"]).output().unwrap();
+    assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
+    assert!(String::from_utf8_lossy(&check.stdout).contains("update_available=true"));
+    let state = fs::read_to_string(dir.join("rt/update_state.json")).unwrap();
+    let cached = json::parse(&state).unwrap();
+    assert_eq!(cached.get_str("latest_tag"), Some(tag.as_str()));
+    let checked_at = cached.get_i64("checked_at_ms").unwrap();
+    assert!(checked_at > 0 && now_ms().saturating_sub(checked_at as u64) < 1_800_000);
+    let mut daemon = ctx().arg("daemon").spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(55);
+    loop {
+        if let Some(status) = daemon.try_wait().unwrap() { assert!(status.success()); break; }
+        if Instant::now() >= deadline {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+            panic!("daemon did not install the cached patch on its first 30-second tick");
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert_eq!(fs::read_to_string(&bin).unwrap(), candidate);
+    assert_eq!(fs::read_to_string(bin_dir.join(".ctx.version")).unwrap().trim(), version);
+    assert!(fs::read(bin_dir.join("ctx.bak")).unwrap() == fs::read(original).unwrap(), "backup must hold the previous executable");
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn ctx_regression_ranged_hashes_return_all_anchors_after_plain_reads_and_edits() {
     let dir = unique_temp_dir("ranged-hashes");
