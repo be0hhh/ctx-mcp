@@ -168,6 +168,28 @@ pub fn op_read_for_host(
             Err(e) => status!(format!("=== {raw_p} [ERROR: {e}] ===\n")),
         };
 
+        // Large build/compile logs: return the diagnostic slice instead of raw lines.
+        if slice.is_none()
+            && !force
+            && meta.len() > 16 * 1024
+            && canon.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("log"))
+        {
+            let mut buf = Vec::new();
+            let read_ok = {
+                use std::io::Read;
+                fs::File::open(&canon).and_then(|f| f.take(crate::cli::diag::MAX_LOG_BYTES).read_to_end(&mut buf)).is_ok()
+            };
+            if read_ok {
+                let rel = display_workspace_path(&canon, Some(&ws_root));
+                let text = crate::cli::diag::compress_diagnostics_capped(&String::from_utf8_lossy(&buf), &ws_root, 15, 2, hashes, 6144);
+                any_ok = true;
+                status!(format!(
+                    "=== {rel} [BUILD LOG {}B compacted to diagnostics; pass {rel}:1-400 for raw lines or --force] ===\n{text}\n\n",
+                    meta.len()
+                ));
+            }
+        }
+
         let mut delta_hit: Option<DeltaHit> = None;
         let need_edit_anchors = hashes && slice.is_some();
         if !force && !need_edit_anchors {
@@ -813,5 +835,26 @@ mod tests {
         assert!(out.contains("(lines 18-18 of 25") && out.contains("18: let value_018 = 18;"), "{out}");
         assert!(!out.contains("value_005") && !out.contains("value_015"), "{out}");
         fs::remove_dir_all(&ws).unwrap();
+    }
+
+    #[test]
+    fn large_build_log_is_compacted_unless_sliced_or_forced() {
+        let (workspace, svc) = new_ws("read-build-log");
+        let mut log = String::new();
+        for i in 0..400 {
+            log.push_str(&format!("[{i}/400] Building CXX object padding/file_{i}.o\n"));
+        }
+        log.push_str("src/a.cpp:10:5: error: use of undeclared identifier 'x'\n   10 |     x = 1;\n      |     ^\n");
+        fs::write(workspace.join("build.log"), &log).unwrap();
+        assert!(log.len() > 16 * 1024);
+        let compact = op_read_for_host(&svc, &["build.log".into()], 8192, false, None, Some(&workspace), None, false).unwrap();
+        assert!(compact.contains("BUILD LOG"), "{compact}");
+        assert!(compact.contains("undeclared identifier"), "{compact}");
+        assert!(compact.len() < log.len() / 2);
+        let sliced = op_read_for_host(&svc, &["build.log:1-3".into()], 8192, false, None, Some(&workspace), None, false).unwrap();
+        assert!(!sliced.contains("BUILD LOG"), "{sliced}");
+        let forced = op_read_for_host(&svc, &["build.log".into()], 8192, true, None, Some(&workspace), None, false).unwrap();
+        assert!(!forced.contains("BUILD LOG"), "{forced}");
+        fs::remove_dir_all(&workspace).unwrap();
     }
 }

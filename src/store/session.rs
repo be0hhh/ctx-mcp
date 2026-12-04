@@ -12,6 +12,7 @@ pub const MAX_DELTA_TOTAL_BYTES: usize = 16 << 20;
 const MAX_SESSIONS_PER_SHARD: usize = 32; // 2,048 concurrent sessions across 64 shards
 const MAX_READ_SPANS_PER_SESSION: usize = 128; // Hard bound per session (4 KiB max)
 const MAX_LARGE_READ_STRIKES: usize = 32;
+const MAX_INSPECTED_PER_SESSION: usize = 512;
 const MAX_STALE_CANDIDATES: usize = 4;
 const DEDUP_RING_SLOTS: usize = 8192;
 const DEDUP_RING_MASK: usize = DEDUP_RING_SLOTS - 1;
@@ -40,6 +41,9 @@ pub struct SessionState {
     pub startup_injected: bool,
     pub is_worker: bool,
     pub large_read_strikes: Vec<(PathId, u64, u64)>,
+    pub inspected: Vec<(PathId, u64)>,
+    /// 0 = no impact yet, 1 = impact seen, 2 = impact gate already fired once.
+    pub impact_state: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -245,6 +249,50 @@ impl RamStore {
             sess.large_read_strikes
                 .push((path_id, content_hash64, cur_step));
             false
+        })
+        .unwrap_or(false)
+    }
+
+    /// Returns `true` if `(path_id, content_hash64)` was already shown by `ctx inspect`
+    /// in this session; otherwise records it and returns `false`.
+    pub fn mark_inspected(&self, session: &str, path_id: PathId, content_hash64: u64) -> bool {
+        if session.is_empty() {
+            return false;
+        }
+        self.with_session_mut(session, |sess| {
+            if sess.inspected.iter().any(|&(p, h)| p == path_id && h == content_hash64) {
+                return true;
+            }
+            sess.inspected.retain(|&(p, _)| p != path_id);
+            if sess.inspected.len() >= MAX_INSPECTED_PER_SESSION {
+                sess.inspected.remove(0);
+            }
+            sess.inspected.push((path_id, content_hash64));
+            false
+        })
+        .unwrap_or(false)
+    }
+
+    pub fn note_impact(&self, session: &str) {
+        if session.is_empty() {
+            return;
+        }
+        let _ = self.with_session_mut(session, |sess| sess.impact_state = 1);
+    }
+
+    /// One-strike gate: returns `true` the first time a session commits an edit without having
+    /// run `ctx impact`; later commits pass.
+    pub fn impact_gate_fires(&self, session: &str) -> bool {
+        if session.is_empty() {
+            return false;
+        }
+        self.with_session_mut(session, |sess| {
+            if sess.impact_state == 0 {
+                sess.impact_state = 2;
+                true
+            } else {
+                false
+            }
         })
         .unwrap_or(false)
     }
@@ -660,6 +708,19 @@ mod tests {
             store.check_session_read("sess-delta", &canon, Some(&dir), None, None),
             SessionReadStatus::Unchanged(_)
         ));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn impact_gate_fires_once_and_is_cleared_by_impact() {
+        let dir = std::env::temp_dir().join(format!("ctx-sess-impact-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&dir).unwrap();
+        let store = RamStore::new(dir.join("snap"));
+        assert!(store.impact_gate_fires("e1"));
+        assert!(!store.impact_gate_fires("e1"));
+        store.note_impact("e2");
+        assert!(!store.impact_gate_fires("e2"));
+        assert!(!store.impact_gate_fires(""));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -38,9 +38,9 @@ const STARTUP_BUDGET_BYTES: usize = 4_000;
 
 const SUBAGENT_STARTUP_DIGEST: &str = "Use the supplied packs and outlines. Batch related `ctx_search` queries or `ctx_symbols` requests. Use `ctx_impact` before authorized edits. Use the `ctx` CLI when MCP is unavailable.";
 
-const AGY_MCP_STARTUP_DIGEST: &str = "Use the supplied packs and outlines. Call exposed `mcp_agent_ctx_*` tools directly and `call_mcp_tool` for lazy tools. Batch related queries or symbols and use `ctx_impact` before authorized edits.";
+const AGY_MCP_STARTUP_DIGEST: &str = "Use the supplied packs and outlines. Call exposed tools by full name (`mcp_agent_ctx_ctx_search`, not `ctx_search`) and `call_mcp_tool` for lazy tools. Batch related queries or symbols and use `ctx_impact` before authorized edits.";
 
-const AGY_WORKER_STARTUP_DIGEST: &str = "Use the supplied packs and outlines. Start with `ctx search` or `ctx inspect` as needed. Batch symbols in one command, e.g. `ctx sym 'File#First' 'File#Second'`. Send independent heavy commands of different kinds in separate parallel `run_command` calls. Use `ctx impact` before authorized edits.";
+const AGY_WORKER_STARTUP_DIGEST: &str = "Use the supplied packs and outlines. Start with `ctx search` or `ctx inspect` as needed. Batch symbols in one command, e.g. `ctx sym 'File#First' 'File#Second'`. Send independent heavy commands of different kinds in separate parallel `run_command` calls. Read code with `ctx read path:start-end` or `ctx sym`, never whole files with `read_file`; AGENTS.md is already in your prompt. Use `ctx impact` before authorized edits.";
 
 #[inline]
 fn capsule_auto_stage_enabled() -> bool {

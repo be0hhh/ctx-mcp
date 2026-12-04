@@ -306,6 +306,7 @@ fn invoke_mcp_tool(
                 "warn_lines",
                 Json::Int(args.get_i64("warn_lines").unwrap_or(600)),
             ),
+            ("force", Json::Bool(args.get_bool("force").unwrap_or(false))),
         ]),
         "ctx_symbols" => Json::obj(vec![
             ("op", Json::Str("symbols".to_string())),

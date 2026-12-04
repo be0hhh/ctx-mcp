@@ -23,7 +23,7 @@ use crate::engine::search::{
     SEARCH_RESPONSE_BYTES,
 };
 use crate::engine::{
-    cap_text, materialize_pack_for_workspace, op_elf_audit_with_baseline, op_inspect,
+    cap_text, materialize_pack_for_workspace, op_elf_audit_with_baseline, op_inspect_for_session,
     op_memo_full, op_outline_with_options, op_read_for_host, op_search, op_search_batch, op_status,
     op_symbols_with_options, parse_shorthand_search_spec, SearchError, SearchOptions,
     AGY_CLI_DEFAULT_MAX_BYTES, AGY_CLI_INLINE_CAP, AGY_MCP_DEFAULT_MAX_BYTES, AGY_MCP_INLINE_CAP,
@@ -415,7 +415,8 @@ fn execute_request_inner(
             let max_bytes =
                 effective_host_max_bytes(req, is_agy, is_agy_cli, DEFAULT_READ_MAX_BYTES);
             let warn_lines = req.get_usize("warn_lines").unwrap_or(600);
-            match op_inspect(svc, &paths, max_files, max_bytes, warn_lines, cwd.as_deref()) {
+            let force = req.get_bool("force").unwrap_or(false);
+            match op_inspect_for_session(svc, &paths, max_files, max_bytes, warn_lines, cwd.as_deref(), session_key, force) {
                 Ok(text) => Json::obj(vec![("ok", Json::Bool(true)), ("text", Json::Str(text))]),
                 Err(e) => Json::obj(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]),
             }
@@ -638,14 +639,32 @@ fn execute_request_inner(
                 cwd.as_deref(),
                 include_git_status,
             ) {
-                Ok(text) => Json::obj(vec![("ok", Json::Bool(true)), ("text", Json::Str(text))]),
+                Ok(text) => {
+                    if let Some(sk) = session_key {
+                        svc.store.note_impact(sk);
+                    }
+                    Json::obj(vec![("ok", Json::Bool(true)), ("text", Json::Str(text))])
+                }
                 Err(e) => Json::obj(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]),
             }
         }
-        OpCode::Edit => match op_edit_with_session(svc, req, session_key, cwd.as_deref()) {
-            Ok(text) => Json::obj(vec![("ok", Json::Bool(true)), ("text", Json::Str(text))]),
-            Err(e) => Json::obj(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]),
-        },
+        OpCode::Edit => {
+            let commit = !req.get_bool("dry_run").unwrap_or(false);
+            if commit && session_key.is_some_and(|sk| svc.store.impact_gate_fires(sk)) {
+                Json::obj(vec![
+                    ("ok", Json::Bool(false)),
+                    (
+                        "error",
+                        Json::Str("REFUSED (one-time): no ctx_impact run in this session. Run ctx_impact on the edit targets (callers, tests), then repeat the same edit.".into()),
+                    ),
+                ])
+            } else {
+                match op_edit_with_session(svc, req, session_key, cwd.as_deref()) {
+                    Ok(text) => Json::obj(vec![("ok", Json::Bool(true)), ("text", Json::Str(text))]),
+                    Err(e) => Json::obj(vec![("ok", Json::Bool(false)), ("error", Json::Str(e))]),
+                }
+            }
+        }
         OpCode::Git => {
             let clamped_req = if is_agy_cli
                 && req

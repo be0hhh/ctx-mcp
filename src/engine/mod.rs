@@ -1,5 +1,5 @@
 // Core concurrent context operations over `BrokerService`:
-//   - `op_inspect` (batch directory/slice triage: lines, size flags, namespaces, includes, symbols)
+//   - `op_inspect_for_session` (batch directory/slice triage: lines, size flags, namespaces, includes, symbols)
 //   - `op_read_for_host` (up to 1 MiB without 800-line truncation)
 //   - `op_outline` (fast structural outline, served from `ACTXSNP2` metadata when unchanged)
 //   - `op_symbols` (`path#Symbol` extraction)
@@ -19,7 +19,7 @@ pub use elf_audit::op_elf_audit;
 pub use elf_audit::op_elf_audit_with_baseline;
 #[allow(unused_imports)]
 pub use outline::op_outline;
-pub use outline::{op_inspect, op_outline_with_options};
+pub use outline::{op_inspect_for_session, op_outline_with_options};
 pub use read::op_read_for_host;
 #[allow(unused_imports)]
 pub use search::{

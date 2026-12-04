@@ -85,6 +85,7 @@ pub(super) fn tool_schemas(write_enabled: bool) -> Json {
                             ("max_files", int_t()),
                             ("max_bytes", int_t()),
                             ("warn_lines", int_t()),
+                            ("force", bool_t()),
                         ]),
                     ),
                     ("required", Json::Arr(vec![Json::Str("paths".into())])),

@@ -565,6 +565,7 @@ Options:\n\
   --since, --since-seq <n>  Start sequence for changes\n\
   --limit, -n <n>       Max events for changes (default: 30, 1..=200)\n\
   --max-bytes <n>       Max output bytes (pack-get / changes)\n\
+  --diff               Add working-tree changed files (git status) to pack paths\n\
   --force               Force full pack re-delivery\n\
   --raw                 Disable doc/config compaction\n\
   --session <id>        Session identifier\n\
@@ -695,6 +696,24 @@ where
     CliParse::Request(Json::obj(fields))
 }
 
+/// Paths changed in the working tree (`git status --porcelain`), existing files only, capped.
+fn changed_workspace_paths(cwd: &str) -> Vec<String> {
+    const MAX_DIFF_PATHS: usize = 32;
+    let Ok(out) = std::process::Command::new("git")
+        .args(["-C", cwd, "status", "--porcelain", "-uall"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.get(3..))
+        .map(|p| p.rsplit(" -> ").next().unwrap_or(p).trim().trim_matches('"').to_string())
+        .filter(|p| std::path::Path::new(cwd).join(p).is_file())
+        .take(MAX_DIFF_PATHS)
+        .collect()
+}
+
 fn build_memo_request<F>(args: &[String], cwd: String, session_fields: F) -> CliParse<Json>
 where
     F: FnOnce(Option<&str>) -> Vec<(&'static str, Json)>,
@@ -719,11 +738,13 @@ where
     let mut session: Option<String> = None;
     let mut paths = Vec::new();
     let mut after_dd = false;
+    let mut from_diff = false;
     let mut i = 1;
     while i < args.len() {
         if !after_dd {
             match args[i].as_str() {
                 "--help" | "-h" => return CliParse::Help(MEMO_USAGE),
+                "--diff" => from_diff = true,
                 "--" => {
                     after_dd = true;
                     i += 1;
@@ -781,6 +802,11 @@ where
             paths.push(Json::Str(args[i].clone()));
         }
         i += 1;
+    }
+    if from_diff {
+        for p in changed_workspace_paths(&cwd) {
+            paths.push(Json::Str(p));
+        }
     }
     let mut fields = vec![
         ("op", Json::Str("memo".to_string())),

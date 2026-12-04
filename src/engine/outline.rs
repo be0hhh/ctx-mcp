@@ -277,13 +277,18 @@ fn extract_header_facts(entry: &CachedFile) -> (Vec<String>, Vec<String>) {
     (namespaces, local_inc)
 }
 
-pub fn op_inspect(
+/// Batch triage of dirs/files. With a session key it omits files already inspected (unchanged)
+/// in that session; `force` repeats them.
+#[allow(clippy::too_many_arguments)]
+pub fn op_inspect_for_session(
     svc: &BrokerService,
     targets: &[String],
     max_files: usize,
     max_bytes: usize,
     warn_lines: usize,
     cwd: Option<&Path>,
+    session_key: Option<&str>,
+    force: bool,
 ) -> Result<String, String> {
     if targets.is_empty() {
         return Err("provide at least one file or directory path".to_string());
@@ -322,6 +327,20 @@ pub fn op_inspect(
                     err
                 ));
             }
+        }
+    }
+
+    let mut seen_before = 0usize;
+    if let (Some(sk), false) = (session_key, force) {
+        items.retain(|it| {
+            let seen = svc.store.mark_inspected(sk, it.entry.path_id, it.entry.content_hash64);
+            seen_before += usize::from(seen);
+            !seen
+        });
+        if items.is_empty() && seen_before > 0 {
+            return Ok(format!(
+                "=== Slice Inspect: {seen_before} files already inspected in this session (unchanged); pass force=true to repeat ===\n"
+            ));
         }
     }
 
@@ -376,6 +395,9 @@ pub fn op_inspect(
         out.push_str(&header_prefix);
         out.push_str(&top_flags.join(", "));
         out.push_str(") ===\n");
+    }
+    if seen_before > 0 {
+        out.push_str(&format!("(+{seen_before} files already inspected in this session omitted; force=true repeats)\n"));
     }
 
     let sym_show = if items.len() > 35 { 4 } else { 6 };
@@ -544,7 +566,7 @@ mod tests {
         svc.allowlist.register_hint(&ws, true).unwrap();
 
         for budget in [1024usize, 9_200usize] {
-            let out = op_inspect(&svc, &[".".into()], 80, budget, 600, Some(&ws)).unwrap();
+            let out = op_inspect_for_session(&svc, &[".".into()], 80, budget, 600, Some(&ws), None, false).unwrap();
             assert!(
                 out.len() <= budget + 128,
                 "budget={budget} exceeded: len={}",
@@ -572,5 +594,25 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn inspect_omits_files_already_shown_in_session_unless_forced() {
+        let tok = crate::base::security::generate_csprng_token().unwrap();
+        let ws = std::env::temp_dir().join(format!("ctx-inspect-delta-{tok}"));
+        fs::create_dir(&ws).unwrap();
+        fs::write(ws.join("a.rs"), "pub fn alpha() {}\n").unwrap();
+        let svc = BrokerService::new_ephemeral_inproc(ws.join("snap.bin"));
+        svc.allowlist.register_hint(&ws, true).unwrap();
+        let t = [".".to_string()];
+        let first = op_inspect_for_session(&svc, &t, 80, 9_000, 600, Some(&ws), Some("s1"), false).unwrap();
+        assert!(first.contains("a.rs"), "{first}");
+        let second = op_inspect_for_session(&svc, &t, 80, 9_000, 600, Some(&ws), Some("s1"), false).unwrap();
+        assert!(second.contains("already inspected") && !second.contains("a.rs ("), "{second}");
+        let other = op_inspect_for_session(&svc, &t, 80, 9_000, 600, Some(&ws), Some("s2"), false).unwrap();
+        assert!(other.contains("a.rs"), "{other}");
+        let forced = op_inspect_for_session(&svc, &t, 80, 9_000, 600, Some(&ws), Some("s1"), true).unwrap();
+        assert!(forced.contains("a.rs"), "{forced}");
+        fs::remove_dir_all(&ws).unwrap();
     }
 }
