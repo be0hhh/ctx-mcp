@@ -134,3 +134,5 @@ Two-turn navigation benchmark on an isolated 850-file repo: **Cold** 4-anchor ta
 [Full Benchmarks, Edit/Polyglot & Load Results](benchmarks/README.md) ·
 [Manual Setup & CLI](setup/README.md) ·
 [Releases & Changelog](https://github.com/be0hhh/ctx-mcp/releases)
+
+[![M8ven Score](https://m8ven.ai/badge/mcp/be0hhh-ctx-mcp-4gznva?v=6a76d31afe9e3839e0a6d130faf5307f)](https://m8ven.ai/mcp/be0hhh-ctx-mcp-4gznva?s=readme)
