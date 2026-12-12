@@ -8,7 +8,7 @@ use super::{
 use crate::base::json::{self, Json};
 use crate::base::security::is_sensitive_path;
 use crate::broker::HostContext;
-use crate::engine::{materialize_pack_for_workspace, walk_source_dir};
+use crate::engine::{append_pack_previews, walk_source_dir};
 use crate::rpc::BrokerService;
 use crate::store::{
     is_multimodal_or_binary_ext, resolve_input_path, shared_repo_key, MissingResolution, RamStore,
@@ -656,6 +656,7 @@ pub(super) fn extract_pack_tags(text: &str) -> Vec<String> {
             || slug.len() > 96
             || slug.starts_with('.')
             || slug.contains("..")
+            || crate::broker::contains_known_secret(slug)
             || !slug
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
@@ -672,23 +673,12 @@ pub(super) fn extract_pack_tags(text: &str) -> Vec<String> {
     out
 }
 
-fn clip_utf8_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut cut = max_bytes;
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    &s[..cut]
-}
-
 pub(super) fn prewarm_and_build_startup_capsule(
     svc: &BrokerService,
     brief: &str,
     cwd: Option<&Path>,
     ws_root: Option<&Path>,
-    session_key: Option<&str>,
+    _session_key: Option<&str>,
     channel: StartupChannel,
 ) -> String {
     let candidates = extract_candidate_paths_from_text(svc, brief, cwd, ws_root);
@@ -742,48 +732,15 @@ pub(super) fn prewarm_and_build_startup_capsule(
         // 2. Materialize explicit `pack:<slug>` tags from brief (max 2 packs, <= 1,800 B total)
         let pack_tags = extract_pack_tags(brief);
         if !pack_tags.is_empty() {
-            let header = "\nPre-loaded packs:\n";
+            let header = "\nPre-loaded packs:";
             let avail_total = STARTUP_BUDGET_BYTES
                 .saturating_sub(msg.len() + header.len())
                 .min(STARTUP_PACKS_BUDGET_BYTES);
-            if avail_total >= 128 {
-                let mut packs_buf = String::new();
-                for slug in &pack_tags {
-                    let rem = avail_total.saturating_sub(packs_buf.len());
-                    if rem < 96 {
-                        break;
-                    }
-                    if let Ok(rendered) = materialize_pack_for_workspace(
-                        svc,
-                        root,
-                        slug,
-                        session_key,
-                        false,
-                        false,
-                        rem,
-                    ) {
-                        if rendered.len() <= rem {
-                            packs_buf.push_str(&rendered);
-                            if !packs_buf.ends_with('\n') {
-                                packs_buf.push('\n');
-                            }
-                        } else {
-                            let suffix = "\n... [truncated]\n";
-                            let cut_budget = rem.saturating_sub(suffix.len());
-                            if cut_budget > 0 {
-                                packs_buf.push_str(clip_utf8_bytes(&rendered, cut_budget));
-                                packs_buf.push_str(suffix);
-                            }
-                            break;
-                        }
-                    }
-                }
-                if !packs_buf.is_empty()
-                    && msg.len() + header.len() + packs_buf.len() <= STARTUP_BUDGET_BYTES
-                {
-                    msg.push_str(header);
-                    msg.push_str(&packs_buf);
-                }
+            let mut packs_buf = String::new();
+            append_pack_previews(svc, root, &pack_tags, &mut packs_buf, avail_total, avail_total);
+            if !packs_buf.is_empty() {
+                msg.push_str(header);
+                msg.push_str(&packs_buf);
             }
         }
 
@@ -952,6 +909,18 @@ mod tests {
         assert!(msg.contains("Recent workspace changes:"), "{msg}");
         assert!(msg.contains("engine.rs"), "{msg}");
         assert!(!msg.contains("mcp_agent_ctx_"), "worker startup must be CLI-first: {msg}");
+
+        let get = || crate::engine::materialize_pack_for_workspace(
+            &svc, &root, "swarm-scope", Some("agy:worker-b"), false, false,
+            STARTUP_PACKS_BUDGET_BYTES,
+        ).unwrap();
+        assert!(get().contains("pub fn init_engine()"), "startup must be preview-only");
+        assert!(get().starts_with("[UNCHANGED pack:"));
+        let followup = prewarm_and_build_startup_capsule(
+            &svc, "pack:swarm-scope pack:unavailable", Some(&root), Some(&root),
+            Some("agy:worker-b"), StartupChannel::AgyWorker,
+        );
+        assert!(followup.contains("pub fn init_engine()") && followup.contains("pack:unavailable"));
 
         let _ = fs::remove_dir_all(&dir);
     }

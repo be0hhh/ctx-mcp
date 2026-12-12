@@ -19,6 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const KEEPALIVE_CLIENT_MAX_IDLE: Duration = Duration::from_millis(8);
+pub(super) const SHUTDOWN_IF_IDLE: &str = "shutdown_if_idle";
 
 struct CachedClient {
     runtime_dir: PathBuf,
@@ -115,7 +116,7 @@ pub(super) fn changes_daemon_state(req: &Json) -> bool {
         return true;
     }
     match req.get_str("op") {
-        Some("capsule" | "clear" | "edit" | "hook" | "save_snapshot" | "shutdown") => {
+        Some("capsule" | "clear" | "edit" | "hook" | "save_snapshot" | "shutdown" | SHUTDOWN_IF_IDLE) => {
             true
         }
         Some("memo") => matches!(req.get_str("action"), Some("put" | "clear" | "pack")),
@@ -377,6 +378,30 @@ pub fn stop_daemon_for_install() -> Result<(), String> {
     }
 }
 
+pub(crate) fn stop_idle_daemon_for_install() -> Result<(), String> {
+    invalidate_client_cache();
+    if let Some(info) = read_daemon_info() {
+        return request_idle_shutdown(&info);
+    }
+    match fs::symlink_metadata(super::daemon_info_path()) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        _ => Err("cannot verify daemon state before install".into()),
+    }
+}
+
+pub(super) fn request_idle_shutdown(info: &DaemonInfo) -> Result<(), String> {
+    // Never downgrade to legacy shutdown or retry a busy daemon. Both could
+    // terminate a request whose caller is still waiting for a write result.
+    let request = Json::obj(vec![("op", Json::Str(SHUTDOWN_IF_IDLE.into()))]);
+    match try_send_fresh(info, &request) {
+        SendOutcome::Reply(reply)
+            if reply.get_bool("ok") == Some(true)
+                && reply.get_bool(SHUTDOWN_IF_IDLE) == Some(true) => Ok(()),
+        SendOutcome::Busy => Err("ctx daemon is busy, retry after active requests finish".into()),
+        _ => Err("ctx daemon did not confirm idle shutdown (legacy or unreachable daemon)".into()),
+    }
+}
+
 pub fn call_daemon_or_inproc(req: Json) -> Json {
     if std::env::var("AGENT_CTX_INPROC").as_deref() == Ok("1") {
         return run_inproc(&req);
@@ -490,7 +515,7 @@ pub(super) fn run_inproc(req: &Json) -> Json {
             }
             res
         }
-        "clear" | "save_snapshot" | "shutdown" => Json::obj(vec![
+        "clear" | "save_snapshot" | "shutdown" | SHUTDOWN_IF_IDLE => Json::obj(vec![
             ("ok", Json::Bool(false)),
             ("degraded_inproc", Json::Bool(true)),
             (
@@ -515,13 +540,7 @@ pub(super) fn run_inproc(req: &Json) -> Json {
         }
         "status" => {
             let svc = BrokerService::new_ephemeral_inproc(default_snapshot_path());
-            let mut st = op_status(&svc);
-            if let Json::Obj(ref mut fields) = st {
-                fields.push((
-                    Cow::Borrowed("mode"),
-                    Json::Str("inproc_degraded".to_string()),
-                ));
-            }
+            let st = op_status(&svc);
             Json::obj(vec![
                 ("ok", Json::Bool(true)),
                 ("degraded_inproc", Json::Bool(true)),

@@ -13,7 +13,7 @@ pub const MAX_PACK_DEDUP_ENTRIES: usize = 2048;
 pub const MAX_PACK_NAME_BYTES: usize = 96;
 pub const MAX_PACK_SUMMARY_BYTES: usize = 4096;
 
-const MAX_PACK_SELECTOR_BYTES: usize = 256;
+pub(crate) const MAX_PACK_SELECTOR_BYTES: usize = 256;
 const MAX_PACK_AUTHOR_BYTES: usize = 256;
 const PACK_AUTHOR_UNKNOWN: &str = "unknown";
 

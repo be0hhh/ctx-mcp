@@ -5,6 +5,7 @@
 //!       to avoid `ETXTBSY` / Windows file locks), creates `.bak` backups before modifying
 //!       existing configs, adds `%USERPROFILE%\.local\bin` to Windows User `PATH` when needed,
 //!       and configures global MCP + `agent-context` hooks across Antigravity, Codex, and Claude.
+//!   - `ctx install --binary-only [--check]` manages just the executable and its two stamps.
 //!   - `ctx uninstall [--targets agy,claude,codex] [--all] [--keep-binary] [--no-wsl-bridge]`
 //!   - `ctx doctor [--json]`
 
@@ -377,8 +378,29 @@ fn prepare_install(
     Ok(plan)
 }
 
+fn install_binary_only(bin: &Path, check_only: bool) -> Result<(), String> {
+    // A check is read-only, including when the runtime directory does not exist.
+    let _lock = (!check_only).then(update::acquire_update_lock).transpose()?;
+    let mut plan = InstallPlan::default();
+    plan::plan_binary_only(&mut plan, bin)?;
+    if check_only {
+        plan.recheck()?;
+        if let Some(stale) = plan.0.iter().find(|file| file.changed()) {
+            return Err(format!("stale {}", stale.path.display()));
+        }
+    } else {
+        let mut spawn_guard = None;
+        plan.apply_binary_only(bin, || {
+            spawn_guard = Some(update::block_daemon_spawn()?);
+            crate::rpc::client::stop_idle_daemon_for_install()
+        }, |from, to| fs::rename(from, to))?;
+    }
+    Ok(())
+}
+
 pub fn run_install_cli(args: &[String]) -> i32 {
     let mut check_only = false;
+    let mut binary_only = false;
     let mut interactive = false;
     let mut wsl_bridge = true;
     let mut codex_rules = true;
@@ -389,6 +411,7 @@ pub fn run_install_cli(args: &[String]) -> i32 {
     while i < args.len() {
         match args[i].as_str() {
             "--check" => check_only = true,
+            "--binary-only" => binary_only = true,
             "--interactive" | "-i" => interactive = true,
             "--no-wsl-bridge" => wsl_bridge = false,
             "--no-codex-rules" => codex_rules = false,
@@ -446,8 +469,22 @@ pub fn run_install_cli(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let codex_home = effective_codex_home(&home);
     let ctx_bin = target_ctx_bin(&home);
+    if binary_only {
+        if args.iter().any(|arg| !matches!(arg.as_str(), "--binary-only" | "--check")) {
+            eprintln!("ctx install: --binary-only can only be combined with --check");
+            return 1;
+        }
+        let mode = if check_only { "--binary-only --check" } else { "--binary-only" };
+        if let Err(e) = install_binary_only(&ctx_bin, check_only) {
+            eprintln!("ctx install {mode}: {e}");
+            return 1;
+        }
+        println!("ctx install {mode}: OK (ctx={})", ctx_bin.display());
+        return 0;
+    }
+
+    let codex_home = effective_codex_home(&home);
     let saved_targets = load_saved_targets(&ctx_bin);
     let saved_eager = load_saved_eager(&ctx_bin);
     let eager_mode = explicit_eager.or(saved_eager).unwrap_or(EagerMode::Core);

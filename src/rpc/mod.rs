@@ -23,7 +23,7 @@ use crate::engine::search::{
     SEARCH_RESPONSE_BYTES,
 };
 use crate::engine::{
-    cap_text, materialize_pack_for_workspace, op_elf_audit_with_baseline, op_inspect_for_session,
+    append_pack_previews, cap_text, op_elf_audit_with_baseline, op_inspect_for_session,
     op_memo_full, op_outline_with_options, op_read_for_host, op_search, op_search_batch, op_status,
     op_symbols_with_options, parse_shorthand_search_spec, SearchError, SearchOptions,
     AGY_CLI_DEFAULT_MAX_BYTES, AGY_CLI_INLINE_CAP, AGY_MCP_DEFAULT_MAX_BYTES, AGY_MCP_INLINE_CAP,
@@ -564,21 +564,12 @@ fn execute_request_inner(
                                 .allowlist
                                 .register_hint(&context.workspace, false)
                                 .unwrap_or_else(|| context.workspace.clone());
-                            let per_pack = if context.host == "agy" { 4096 } else { 16_384 };
-                            for pname in &pack_refs {
-                                if let Ok(rendered) = materialize_pack_for_workspace(
-                                    svc,
-                                    &ws_root,
-                                    pname,
-                                    session_key,
-                                    false,
-                                    false,
-                                    per_pack,
-                                ) {
-                                    text.push_str("\n\n");
-                                    text.push_str(&rendered);
-                                }
-                            }
+                            let (budget, per_pack) = if context.host == "agy" {
+                                (AGY_MCP_DEFAULT_MAX_BYTES, 4096)
+                            } else {
+                                (usize::MAX, 16_384)
+                            };
+                            append_pack_previews(svc, &ws_root, &pack_refs, &mut text, budget, per_pack);
                         }
                         Ok(text)
                     }
@@ -848,6 +839,77 @@ mod tests {
 
     fn request(op: &str) -> Json {
         Json::obj(vec![("op", Json::Str(op.to_string()))])
+    }
+
+    #[test]
+    fn agy_capsule_claim_preserves_assignment_and_all_refs_without_consuming_pack_get() {
+        use crate::broker::{key_in_assignment, HostContext, Recipient};
+
+        let dir = std::env::temp_dir().join(format!(
+            "ctx-claim-packs-{}-{}", std::process::id(), now_ms_u64()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("task.rs"), "fn work() {}").unwrap();
+        let svc = BrokerService::new_ephemeral_inproc(dir.join("snap.bin"));
+        let root = svc.allowlist.register_hint(&dir, true).unwrap();
+        let parent = HostContext {
+            host: "agy", session: "parent".into(), agent: None,
+            workspace: root.clone(), codex_origin: None,
+        };
+        let worker = HostContext { agent: Some("worker".into()), ..parent.clone() };
+        let registry = &svc.broker.capsules;
+        let claim = |brief: &str, names: &[String], call: &str| {
+            let launch = registry.prepare_with_packs(
+                &parent, WorkspaceMode::Inherit, brief, names.to_vec(), Some(call), 0,
+            ).unwrap();
+            assert!(launch.len() <= AGY_MCP_DEFAULT_MAX_BYTES && launch.starts_with(brief));
+            registry.bind_receipt(&parent, call, Recipient::Agent("worker".into()));
+            let result = execute_request(&svc, &Json::obj(vec![
+                ("op", Json::Str("capsule".into())),
+                ("action", Json::Str("claim".into())),
+                ("key", Json::Str(key_in_assignment(&launch).unwrap().into())),
+                ("ctx_context", Json::Str(registry.issue_mcp_ticket(worker.clone(), "capsule").unwrap())),
+            ]));
+            assert_eq!(result.get_bool("ok"), Some(true), "{result:?}");
+            let text = result.get_str("text").unwrap();
+            assert!(text.len() <= AGY_MCP_DEFAULT_MAX_BYTES && text.starts_with(brief));
+            for name in names {
+                assert!(text.contains(&format!("pack:{name}")));
+            }
+            text.to_owned()
+        };
+        let names: Vec<_> = (0..4).map(|n| format!("task-{n}")).collect();
+        for name in &names {
+            svc.broker.packs.put_pack(
+                &shared_repo_key(&root), name, vec!["task.rs".into()], Some(&"a".repeat(3700)), "test",
+            ).unwrap();
+        }
+        let preview = claim(&"brief ".repeat(150), &names, "first");
+        assert!(preview.matches("fn work()").count() >= 2);
+        let get = || {
+            let result = execute_request(&svc, &Json::obj(vec![
+                ("op", Json::Str("memo".into())),
+                ("action", Json::Str("pack_get".into())),
+                ("topic", Json::Str(names[0].clone())),
+                ("max_bytes", Json::Int(4096)),
+                ("ctx_context", Json::Str(registry.issue_mcp_ticket(worker.clone(), "memo").unwrap())),
+            ]));
+            result.get_str("text").unwrap().to_owned()
+        };
+        assert!(get().contains("fn work()"));
+        assert!(get().starts_with("[UNCHANGED pack:"));
+
+        let long_refs: Vec<_> = (0..4).map(|n| format!("{}-{n}", "x".repeat(94))).collect();
+        let brief = "я".repeat(4280);
+        let refs_only = claim(&brief, &long_refs, "refs-only");
+        assert_eq!(refs_only, format!("{brief}\npack:{}\n", long_refs.join(", pack:")));
+        for (oversize, refs) in [("x".repeat(8600), long_refs), ("x".repeat(8900), vec![])] {
+            let err = registry.prepare_with_packs(
+                &parent, WorkspaceMode::Inherit, &oversize, refs, None, 0,
+            ).unwrap_err();
+            assert!(err.contains("shorten the assignment"));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

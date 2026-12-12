@@ -8,6 +8,9 @@ use crate::base::simd::{
     bloom128_may_contain, line_slice_at, push_u32, push_usize, search_lines_literals,
     trigram_bloom128_ascii_lower, FastHashMap,
 };
+use crate::engine::symbols::{
+    has_qual_suffix, heading_ambiguity, is_markdown_heading, split_last_qual, symbol_matches_selector,
+};
 use crate::engine::{is_safe_shorthand_candidate, DEFAULT_READ_MAX_BYTES};
 use crate::parser::{is_ident_char, SymbolKind, SymbolSpan};
 use crate::rpc::BrokerService;
@@ -55,10 +58,16 @@ pub fn op_impact_with_git(
             Err(err) => { slots.push(TargetSlot::Error(format!("=== {raw_path} [ERROR: {err}] ===\n"))); continue; }
         };
         let (sym_idx, window_range) = match mode {
-            ImpactSpec::Sym(query) => match match_symbol_idx(&entry, &query) {
-                Some(idx) => (Some(idx), None),
-                None => { slots.push(TargetSlot::Error(format!("=== {}#{query} [NOT FOUND] ===\nAvailable: {}\n\n", entry.rel_path, RamStore::format_outline_compact(&entry, 15)))); continue; }
-            },
+            ImpactSpec::Sym(query) => {
+                if let Some(reason) = heading_ambiguity(&entry.symbols, &query) {
+                    slots.push(TargetSlot::Error(format!("=== {}#{query} {reason} ===\n", entry.rel_path)));
+                    continue;
+                }
+                match match_symbol_idx(&entry, &query) {
+                    Some(idx) => (Some(idx), None),
+                    None => { slots.push(TargetSlot::Error(format!("=== {}#{query} [NOT FOUND] ===\nAvailable: {}\n\n", entry.rel_path, RamStore::format_outline_compact(&entry, 15)))); continue; }
+                }
+            }
             ImpactSpec::Line(ln) => enclosing_symbol_idx(&entry, ln).map_or_else(|| {
                 let tot = (entry.line_count as usize).max(1);
                 let focus = ln.clamp(1, tot);
@@ -194,14 +203,6 @@ fn resolve_target_file(svc: &BrokerService, raw_path: &str, query: &str, cwd: Op
     resolved
 }
 
-fn split_last_qual(s: &str) -> (Option<&str>, &str) {
-    match (s.rfind("::").map(|i| (i, i + 2)), s.rfind('.').map(|i| (i, i + 1))) {
-        (Some((ci, cn)), Some((di, dn))) => if ci >= di { (Some(&s[..ci]), &s[cn..]) } else { (Some(&s[..di]), &s[dn..]) },
-        (Some((i, n)), None) | (None, Some((i, n))) => (Some(&s[..i]), &s[n..]),
-        (None, None) => (None, s),
-    }
-}
-
 fn go_receiver_type(sig: &str) -> Option<&str> {
     let recv = sig.strip_prefix("func ")?.trim_start().strip_prefix('(')?.split_once(')')?.0.trim();
     let base = recv.split_once('[').map_or(recv, |(b, _)| b).trim();
@@ -209,13 +210,6 @@ fn go_receiver_type(sig: &str) -> Option<&str> {
     let ty = ty.rsplit_once('.').map_or(ty, |(_, t)| t);
     let end = ty.bytes().position(|b| !is_ident_char(b)).unwrap_or(ty.len());
     (end > 0).then_some(&ty[..end])
-}
-
-fn has_qual_suffix(name: &str, query: &str, ci: bool) -> bool {
-    if name.len() <= query.len() { return false; }
-    let cut = name.len() - query.len();
-    let ok = if ci { name[cut..].eq_ignore_ascii_case(query) } else { &name[cut..] == query };
-    ok && (name[..cut].ends_with("::") || name[..cut].ends_with('.'))
 }
 
 fn enclosing_owner<'a>(entry: &'a CachedFile, sym: &SymbolSpan) -> Option<&'a str> {
@@ -226,6 +220,9 @@ fn enclosing_owner<'a>(entry: &'a CachedFile, sym: &SymbolSpan) -> Option<&'a st
 }
 
 fn match_symbol_idx(entry: &CachedFile, query: &str) -> Option<usize> {
+    if entry.symbols.first().is_some_and(|s| is_markdown_heading(s.kind)) {
+        return entry.symbols.iter().position(|s| symbol_matches_selector(s, query));
+    }
     let qual = split_last_qual(query);
     let q_pair = qual.0.map(|o| (bare_identifier(o), qual.1)).filter(|(o, m)| !o.is_empty() && !m.is_empty());
     let owner_matches = |s: &SymbolSpan, owner: &str, ci: bool| -> bool {
@@ -479,6 +476,40 @@ mod tests {
     use crate::base::simd::line_hash3;
     use crate::edit::hashline::hash3_str;
     use std::fs;
+
+    #[test]
+    fn impact_resolves_utf8_headings_and_rejects_ambiguous_sections() {
+        assert!(!has_qual_suffix("Большой план", "Приёмка", false));
+        assert!(!has_qual_suffix("Большой план", "Приёмка", true));
+        assert!(!has_qual_suffix("Тип::Read", "read", false));
+        assert!(has_qual_suffix("Тип::Read", "read", true));
+        let ws = std::env::temp_dir().join(format!(
+            "ctx-impact-plan-{}-{}", std::process::id(), crate::store::now_ms_u64()
+        ));
+        fs::create_dir(&ws).unwrap();
+        let long = "Проверка точного сопоставления заголовка последнего раздела плана";
+        fs::write(ws.join("план.md"), format!(
+            "# Большой план\n## Этап\nначало\n## Этап\nпродолжение\n\
+             ## Приёмка\nготово\n## A.Done\nпервый\n## Done\nвторой\n## {long}\nрезультат\n"
+        )).unwrap();
+        let svc = BrokerService::new_ephemeral_inproc(ws.join("snapshot"));
+        svc.allowlist.register_hint(&ws, true).unwrap();
+        let impact = |target: &str| {
+            op_impact_with_git(&svc, &[target.into()], 1, false, 4096, Some(&ws), false)
+        };
+        let out = impact("план.md#Приёмка").unwrap();
+        assert!(out.contains("план.md#Приёмка") && out.contains("| готово"), "{out}");
+        let error = impact("план.md#Этап").unwrap_err();
+        assert!(error.contains("[AMBIGUOUS]") && error.contains("L2-L3, L4-L5"), "{error}");
+        let by_line = impact("план.md:4").unwrap();
+        assert!(by_line.contains("| продолжение") && !by_line.contains("| начало"), "{by_line}");
+        let done = impact("план.md#Done").unwrap();
+        assert!(done.contains("план.md#Done") && done.contains("| второй"), "{done}");
+        assert!(impact("план.md#done").unwrap_err().contains("[NOT FOUND]"));
+        let last = impact(&format!("план.md#{long}")).unwrap();
+        assert!(last.contains("| результат"), "{last}");
+        fs::remove_dir_all(&ws).unwrap();
+    }
 
     #[test]
     fn impact_filters_noise_context_tests_manifests_and_qualified_dot_colon_methods() {

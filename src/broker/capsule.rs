@@ -15,6 +15,7 @@ const CLI_LEASE_TTL: Duration = Duration::from_secs(300);
 #[allow(dead_code)]
 const MAX_CLI_LEASES: usize = 4096;
 const MAX_BRIEF_BYTES: usize = 64 * 1024;
+pub const AGY_MCP_DEFAULT_MAX_BYTES: usize = 9_000; // Fits under Antigravity's ~10 KB inline cap.
 const KEY_PREFIX: &str = "CTX_CAPSULE_KEY=";
 const CLAIM_HINT: &str = "Call MCP tool agent_ctx ctx_capsule (not shell ctx) with action=\"claim\" and key set to the value below as your first tool call. If the launch receipt is pending, retry once. If delivery is unavailable, use the assignment above.";
 
@@ -164,6 +165,9 @@ impl CapsuleRegistry {
             return Err("invalid capsule pack_refs (max 4, non-empty <= 96B)".into());
         }
         let pack_refs: Vec<String> = pack_refs.into_iter().map(|s| s.trim().to_owned()).collect();
+        if pack_refs.iter().any(|name| super::contains_known_secret(name)) {
+            return Err("REFUSED: capsule pack reference contains known secret material".into());
+        }
         let now = Instant::now();
         let mut state = self
             .state
@@ -190,6 +194,13 @@ impl CapsuleRegistry {
         if state.entries.contains_key(&key) {
             return Err("capsule key collision".into());
         }
+        let launch = assignment(brief, &key);
+        if parent.host == "agy"
+            && (launch.len() > AGY_MCP_DEFAULT_MAX_BYTES
+                || brief.len() + pack_reference_note(&pack_refs).len() > AGY_MCP_DEFAULT_MAX_BYTES)
+        {
+            return Err("capsule exceeds the AGY inline limit including launch instructions or pack references; shorten the assignment or use the original assignment directly".into());
+        }
         state.entries.insert(
             key.clone(),
             Entry {
@@ -204,7 +215,7 @@ impl CapsuleRegistry {
             },
         );
         state.peak = state.peak.max(state.entries.len());
-        Ok(assignment(brief, &key))
+        Ok(launch)
     }
 
     pub fn record_launch(&self, parent: &HostContext, key: &str, call_id: &str) {
@@ -417,6 +428,15 @@ fn recipient_matches(entry: &Entry, child: &HostContext) -> bool {
 
 fn assignment(brief: &str, key: &str) -> String {
     format!("{brief}\n\n{CLAIM_HINT}\n{KEY_PREFIX}{key}")
+}
+
+/// Keep every reference recoverable even when no preview fits after the assignment.
+pub(crate) fn pack_reference_note(names: &[String]) -> String {
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!("\npack:{}\n", names.join(", pack:"))
+    }
 }
 
 pub fn key_in_assignment(brief: &str) -> Option<&str> {

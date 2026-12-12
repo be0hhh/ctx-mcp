@@ -1,6 +1,6 @@
 //! Structural outline parsers for CMake, Markdown/MDX, TOML, JSON/JSONC, YAML, and SQL.
 
-use super::{compact_ws, SymbolKind, SymbolSpan};
+use super::{compact_ws, SymbolKind, SymbolSpan, MAX_MARKDOWN_HEADING_BYTES};
 use crate::base::simd::line_slice_at;
 
 const MAX_STRUCTURED_SYMBOLS: usize = 512;
@@ -74,7 +74,14 @@ pub(super) fn parse_markdown(text: &str, line_offsets: &[u32]) -> Vec<SymbolSpan
                 }
             }
             let kind = match hashes { 1 => SymbolKind::H1, 2 => SymbolKind::H2, 3 => SymbolKind::H3, _ => SymbolKind::H4 };
-            let name = compact_ws(trimmed[hashes + 1..].trim(), 80);
+            let heading = trimmed[hashes + 1..].trim();
+            let name = if heading.len() <= MAX_MARKDOWN_HEADING_BYTES {
+                heading.into()
+            } else {
+                let mut end = MAX_MARKDOWN_HEADING_BYTES;
+                while !heading.is_char_boundary(end) { end += 1; }
+                format!("{}…", &heading[..end]).into_boxed_str()
+            };
             let idx = symbols.len();
             symbols.push(SymbolSpan { kind, name, signature: compact_ws(trimmed, 100), start_line: line_no, end_line: total_lines });
             stack.push((level, idx));
@@ -413,6 +420,19 @@ pub(super) fn parse_sql(text: &str, line_offsets: &[u32]) -> Vec<SymbolSpan> {
 mod tests {
     use super::*;
     use crate::base::simd::scan_source_bytes;
+
+    #[test]
+    fn markdown_keeps_full_selector_and_bounds_oversized_utf8_preview() {
+        let exact = "Я".repeat(128);
+        let md = format!("## {exact}\n## X{}\n", "Я".repeat(2048));
+        let scan = scan_source_bytes(md.into_bytes()).unwrap();
+        let headings = parse_markdown(&scan.text, &scan.line_offsets);
+        assert_eq!(&*headings[0].name, exact.as_str());
+        let preview = &headings[1].name;
+        assert!(preview.len() > MAX_MARKDOWN_HEADING_BYTES);
+        assert!(preview.len() <= MAX_MARKDOWN_HEADING_BYTES + 6);
+        assert!(preview.ends_with('…'));
+    }
 
     #[test]
     fn markdown_tracks_h1_to_h4_nested_spans_and_four_backtick_fences() {

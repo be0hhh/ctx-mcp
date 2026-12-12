@@ -21,6 +21,7 @@ pub fn compact_lines_for_ext(ext: &str, lines: &[(usize, &str)], merge_json_leav
     }
 }
 
+#[allow(dead_code)] // Public library helper used by ctx-bench, outside the standalone CLI.
 pub fn compact_text_for_ext(ext: &str, text: &str, merge_json_leaves: bool) -> String {
     if text.is_empty() { return String::new(); }
     let lines: Vec<(usize, &str)> = text.lines().enumerate().map(|(i, s)| (i + 1, s)).collect();

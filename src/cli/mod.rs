@@ -145,7 +145,8 @@ Deduplicates verbose compiler/test/log output or compacts large JSON.\n\
 Options:\n\
   -h, --help            Show this help";
 
-const INSTALL_USAGE: &str = "Usage: ctx install [--targets agy,claude,codex] [--all] [--eager core|search|all|none] [--no-wsl-bridge] [--no-codex-rules] [--check]\n\
+const INSTALL_USAGE: &str = "Usage: ctx install --binary-only [--check]\n\
+  ctx install [--targets agy,claude,codex] [--all] [--eager core|search|all|none] [--no-wsl-bridge] [--no-codex-rules] [--check]\n\
 Options:\n\
   -h, --help            Show this help";
 
@@ -696,22 +697,94 @@ where
     CliParse::Request(Json::obj(fields))
 }
 
-/// Paths changed in the working tree (`git status --porcelain`), existing files only, capped.
-fn changed_workspace_paths(cwd: &str) -> Vec<String> {
-    const MAX_DIFF_PATHS: usize = 32;
-    let Ok(out) = std::process::Command::new("git")
-        .args(["-C", cwd, "status", "--porcelain", "-uall"])
+/// Porcelain v1 -z lists the destination first and uses a second field for
+/// the rename/copy source. Paths are relative to the inner Git repository,
+/// while pack selectors are relative to the workspace (possibly its parent).
+fn append_diff_paths(
+    status: &[u8],
+    repo: &std::path::Path,
+    workspace: &std::path::Path,
+    paths: &mut Vec<Json>,
+) -> usize {
+    use crate::broker::pack::{MAX_PACK_SELECTORS, MAX_PACK_SELECTOR_BYTES};
+    let mut records = status.split(|&b| b == 0).filter(|r| !r.is_empty());
+    let mut skipped = 0;
+    while let Some(record) = records.next() {
+        if record.len() < 4 || record[2] != b' ' {
+            skipped += 1;
+            continue;
+        }
+        if record[..2].iter().any(|&b| b == b'R' || b == b'C') {
+            records.next();
+        }
+        let Ok(name) = std::str::from_utf8(&record[3..]) else {
+            skipped += 1;
+            continue;
+        };
+        let file = repo.join(name);
+        let Some(rel) = file.strip_prefix(workspace).ok().and_then(|p| p.to_str()) else {
+            skipped += 1;
+            continue;
+        };
+        #[cfg(windows)]
+        let normalized = rel.replace('\\', "/");
+        #[cfg(windows)]
+        let rel = normalized.as_str();
+        if paths.iter().any(|p| p.as_str() == Some(rel)) {
+            continue;
+        }
+        // A filename must round-trip as a whole-file selector without being
+        // interpreted as a symbol, line range, quoted path or home alias.
+        if paths.len() >= MAX_PACK_SELECTORS
+            || rel.len() > MAX_PACK_SELECTOR_BYTES
+            || rel.contains(['#', ':', '\\'])
+            || rel.chars().any(char::is_control)
+            || crate::store::paths::resolve_input_path(rel, Some(workspace)) != file
+            || !file.symlink_metadata().is_ok_and(|meta| meta.is_file())
+        {
+            skipped += 1;
+            continue;
+        }
+        paths.push(Json::Str(rel.to_string()));
+    }
+    skipped
+}
+
+fn add_workspace_diff(cwd: &str, paths: &mut Vec<Json>) -> Result<(), String> {
+    if cwd.contains(char::REPLACEMENT_CHARACTER)
+        || crate::store::paths::resolve_input_path(cwd, None) != std::path::Path::new(cwd)
+        || std::env::var_os("GIT_DIR").is_some()
+        || std::env::var_os("GIT_WORK_TREE").is_some()
+    {
+        return Err("ctx memo --diff: ambiguous Git worktree, use explicit selectors".into());
+    }
+    let dir = std::fs::canonicalize(cwd).map_err(|e| format!("ctx memo --diff: {e}"))?;
+    let repo = dir.ancestors().find(|p| p.join(".git").exists())
+        .ok_or("ctx memo --diff: no Git worktree")?;
+    let workspace = crate::base::security::find_superproject_root(repo)
+        .ok_or("ctx memo --diff: no workspace")?;
+    let out = std::process::Command::new("git")
+        .args(["--no-optional-locks", "-C", cwd, "status", "--porcelain=v1", "-z", "-uall", "--", "."])
         .output()
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.get(3..))
-        .map(|p| p.rsplit(" -> ").next().unwrap_or(p).trim().trim_matches('"').to_string())
-        .filter(|p| std::path::Path::new(cwd).join(p).is_file())
-        .take(MAX_DIFF_PATHS)
-        .collect()
+        .map_err(|e| format!("ctx memo --diff: {e}"))?;
+    if !out.status.success() {
+        return Err("ctx memo --diff: git status failed".to_string());
+    }
+    let skipped = append_diff_paths(&out.stdout, repo, &workspace, paths);
+    if skipped != 0 {
+        eprintln!("ctx memo --diff: skipped {skipped} missing, unsupported or over-limit paths");
+    }
+    Ok(())
+}
+
+fn matching_daemon(reply: &Json) -> bool {
+    reply.get_bool("ok") == Some(true)
+        && reply.get_bool("degraded_inproc") != Some(true)
+        && reply.get("status").is_some_and(|status| {
+            status.get_str("mode") == Some("daemon")
+                && status.get_str("version") == Some(install::update::CURRENT_VERSION)
+                && status.get_str("build_flavor") == Some(crate::base::ext::policy().build_flavor())
+        })
 }
 
 fn build_memo_request<F>(args: &[String], cwd: String, session_fields: F) -> CliParse<Json>
@@ -804,8 +877,11 @@ where
         i += 1;
     }
     if from_diff {
-        for p in changed_workspace_paths(&cwd) {
-            paths.push(Json::Str(p));
+        if action != "pack" {
+            return CliParse::Error("ctx memo: --diff requires pack".to_string());
+        }
+        if let Err(error) = add_workspace_diff(&cwd, &mut paths) {
+            return CliParse::Error(error);
         }
     }
     let mut fields = vec![
@@ -965,7 +1041,7 @@ pub fn dispatch(args: &[String]) -> i32 {
         }
         "status" => {
             if has_help_before_dd(&args[1..]) {
-                println!("Usage: ctx status\nPrint daemon RAM cache, session, and update status JSON.");
+                println!("Usage: ctx status\nPrint daemon RAM cache, session, and update status JSON.\nExit nonzero for an unavailable or mismatched daemon.");
                 return 0;
             }
             let reply =
@@ -981,7 +1057,7 @@ pub fn dispatch(args: &[String]) -> i32 {
             } else {
                 println!("{}", reply.to_json_string());
             }
-            0
+            i32::from(!matching_daemon(&reply))
         }
         "clear" => {
             if has_help_before_dd(&args[1..]) {
@@ -1379,7 +1455,8 @@ fn print_usage() {
         "Usage: ctx <command> [args]\n\
          Commands:\n\
          \x20 ctx setup [--eager core|search|all|none]       Interactive harness scanner & installer\n\
-         \x20 ctx install [--targets agy,claude,codex] [--all] [--eager core|search|all|none] [--no-wsl-bridge] [--no-codex-rules] [--check]\n\
+         \x20 ctx install --binary-only [--check]\n\
+  ctx install [--targets agy,claude,codex] [--all] [--eager core|search|all|none] [--no-wsl-bridge] [--no-codex-rules] [--check]\n\
          \x20 ctx uninstall [--targets agy,claude,codex] [--all] [--keep-binary] [--no-wsl-bridge]\n\
          \x20 ctx doctor [--json]\n\
          \x20 ctx mode [write|read-only]\n\
@@ -1415,6 +1492,58 @@ mod tests {
 
     fn svec(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn memo_diff_handles_renames_unicode_and_unrepresentable_paths() {
+        let dir = std::env::temp_dir().join(format!("ctx-diff-{}-{}", std::process::id(), now_ms_u64()));
+        let repo = dir.join("inner");
+        fs::create_dir_all(&repo).unwrap();
+        for name in ["план A.md", "other", "a#b", "extra"] {
+            fs::write(repo.join(name), "data").unwrap();
+        }
+        let mut paths = vec![Json::Str("inner/other".into())];
+        let input = "R  план A.md\0old -> name\0 M other\0 D gone\0?? a#b\0";
+        assert_eq!(append_diff_paths(input.as_bytes(), &repo, &dir, &mut paths), 2);
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[1].as_str(), Some("inner/план A.md"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(repo.join("extra"), repo.join("link")).unwrap();
+            assert_eq!(append_diff_paths(b"?? link\0", &repo, &dir, &mut paths), 1);
+            fs::write(repo.join("a -> b"), "data").unwrap();
+            assert_eq!(append_diff_paths(b"?? a -> b\0?? \xff\0", &repo, &dir, &mut paths), 1);
+            assert_eq!(paths[2].as_str(), Some("inner/a -> b"));
+        }
+        paths.resize(crate::broker::pack::MAX_PACK_SELECTORS, Json::Null);
+        assert_eq!(append_diff_paths(b"?? extra\0", &repo, &dir, &mut paths), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn status_requires_daemon_identity_from_server() {
+        let snap = std::env::temp_dir().join("ctx-status-test").join("snapshot");
+        let request = || Json::obj(vec![("op", Json::Str("status".into()))]);
+        let daemon = BrokerService::new(snap.clone());
+        let reply = execute_request(&daemon, &request());
+        assert!(matching_daemon(&reply));
+        let local = BrokerService::new_ephemeral_inproc(snap);
+        let fallback = execute_request(&local, &request());
+        assert_eq!(fallback.get("status").unwrap().get_str("mode"), Some("inproc_degraded"));
+        assert!(!matching_daemon(&fallback));
+        for version in [Json::Null, Json::Str("0.0.1".into())] {
+            let mut stale = reply.clone();
+            if let Json::Obj(fields) = &mut stale {
+                let (_, Json::Obj(status)) = fields.iter_mut().find(|(k, _)| k == "status").unwrap()
+                    else { panic!("missing status") };
+                status.retain(|(k, _)| k != "version");
+                if !matches!(version, Json::Null) {
+                    status.push((Cow::Borrowed("version"), version));
+                }
+            }
+            assert!(!matching_daemon(&stale));
+        }
+        assert!(!matching_daemon(&Json::obj(vec![("ok", Json::Bool(false))])));
     }
 
     #[test]

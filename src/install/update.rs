@@ -22,7 +22,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-pub const CURRENT_VERSION: &str = "2.5.11";
+pub const CURRENT_VERSION: &str = "2.6.0";
 const RELEASES_LATEST_URL: &str = "https://api.github.com/repos/be0hhh/ctx-mcp/releases/latest";
 const DEFAULT_RELEASE_URL: &str = "https://github.com/be0hhh/ctx-mcp/releases/latest";
 const DEFAULT_UPDATE_TTL_SECS: u64 = 1_800; // 30 min (conditional HTTP ETag 304 = 0 GitHub rate-limit cost)
@@ -491,7 +491,7 @@ fn fetch_latest_release_unconditional(timeout_secs: &str, prev: Option<&UpdateSt
     parse_release_payload(&raw, String::new(), prev)
 }
 
-struct UpdateLockGuard(PathBuf);
+pub(super) struct UpdateLockGuard(PathBuf);
 impl Drop for UpdateLockGuard {
     fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
 }
@@ -510,6 +510,20 @@ fn try_acquire_update_lock(lock_path: &Path) -> Option<UpdateLockGuard> {
     opts.write(true).create_new(true);
     #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
     opts.open(lock_path).ok().map(|_| UpdateLockGuard(lock_path.to_path_buf()))
+}
+
+pub(super) fn acquire_update_lock() -> Result<UpdateLockGuard, String> {
+    try_acquire_update_lock(&lock_file_path())
+        .ok_or_else(|| "another ctx update is already in progress".to_string())
+}
+
+// Even older clients reserve this file with create_new before auto-spawning.
+// An existing reservation means a daemon may not have published its port yet.
+pub(super) fn block_daemon_spawn() -> Result<UpdateLockGuard, String> {
+    let path = runtime_dir().join("daemon.spawn.lock");
+    OpenOptions::new().write(true).create_new(true).open(&path)
+        .map_err(|e| format!("cannot reserve daemon startup while installing: {e}"))?;
+    Ok(UpdateLockGuard(path))
 }
 
 fn is_failed_tag_backed_off(st: &UpdateState, tag: &str, now: u64) -> bool {
@@ -858,8 +872,7 @@ fn download_verify_and_install(
 }
 
 fn run_upstream_update(force: bool) -> Result<String, String> {
-    let _lock = try_acquire_update_lock(&lock_file_path())
-        .ok_or_else(|| "another ctx update is already in progress".to_string())?;
+    let _lock = acquire_update_lock()?;
     let path = state_file_path();
     let prev = read_state_from(&path);
     let (mut state, assets) = fetch_latest_release_unconditional("10", prev.as_ref())?;

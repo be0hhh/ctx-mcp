@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 pub const DEFAULT_READ_MAX_BYTES: usize = 1_048_576; // 1 MiB
-pub const AGY_MCP_DEFAULT_MAX_BYTES: usize = 9_000; // Fits under Antigravity's ~10 KB MCP inline cap
+pub use crate::broker::capsule::AGY_MCP_DEFAULT_MAX_BYTES;
 pub const AGY_MCP_INLINE_CAP: usize = 9_200;
 pub const AGY_CLI_DEFAULT_MAX_BYTES: usize = 9_200; // Fits under Antigravity's ~10,240 B run_command inline cap (incl. wrapper + PTY CRLF)
 pub const AGY_CLI_INLINE_CAP: usize = 9_600;
@@ -474,6 +474,32 @@ pub fn op_memo_full(
     }
 }
 
+/// Previews share the host response budget. Reserve all the references before
+/// expanding any of them, and never mutate the recipient's delivery history.
+pub(crate) fn append_pack_previews(
+    svc: &BrokerService,
+    ws_root: &Path,
+    names: &[String],
+    text: &mut String,
+    budget: usize,
+    per_pack: usize,
+) {
+    let refs = crate::broker::capsule::pack_reference_note(names);
+    if text.len() + refs.len() > budget {
+        return;
+    }
+    text.push_str(&refs);
+    for name in names {
+        let room = (budget - text.len()).min(per_pack);
+        if room < 96 {
+            break;
+        }
+        if let Ok(preview) = materialize_pack_for_workspace(svc, ws_root, name, None, false, false, room) {
+            text.push_str(&preview);
+        }
+    }
+}
+
 pub fn materialize_pack_for_workspace(
     svc: &BrokerService,
     ws_root: &Path,
@@ -483,11 +509,14 @@ pub fn materialize_pack_for_workspace(
     raw: bool,
     max_bytes: usize,
 ) -> Result<String, String> {
+    let budget = max_bytes.min(DEFAULT_READ_MAX_BYTES);
     if pack_name.is_empty() {
-        return Err("pack_get requires a non-empty `topic` pack name".to_string());
+        return Err(cap_text("pack_get requires a non-empty `topic` pack name", budget));
+    }
+    if contains_known_secret(pack_name) {
+        return Err(cap_text("REFUSED: pack name contains known secret material", budget));
     }
     let ws_norm = shared_repo_key(ws_root);
-    let budget = max_bytes.clamp(1024, DEFAULT_READ_MAX_BYTES);
     let pol = crate::base::ext::policy();
     let (is_virtual, summary, selectors): (bool, Option<String>, Vec<String>) =
         if let Some((label, sels)) = pol.resolve_virtual_pack(ws_root, pack_name) {
@@ -495,191 +524,257 @@ pub fn materialize_pack_for_workspace(
         } else if let Some(spec) = svc.broker.packs.get_pack(&ws_norm, pack_name) {
             (false, spec.summary, spec.selectors)
         } else {
-            return Err(format!("shared pack `{pack_name}` not found"));
+            return Err(cap_text(&format!("shared pack `{pack_name}` not found"), budget));
         };
 
-    let mut digest_seed = Vec::with_capacity(256);
-    digest_seed.extend_from_slice(pack_name.as_bytes());
-    digest_seed.push(if raw { 1 } else { 0 });
-    digest_seed.extend_from_slice(&(budget as u64).to_le_bytes());
-    if let Some(ref s) = summary {
-        if contains_known_secret(s) {
-            return Err("REFUSED: pack summary contains known secret material".to_string());
-        }
-        digest_seed.extend_from_slice(s.as_bytes());
+    if summary.as_deref().is_some_and(contains_known_secret) {
+        return Err(cap_text("REFUSED: pack summary contains known secret material", budget));
     }
-
-    let mut body = String::with_capacity(budget.min(8192));
-    if let Some(ref s) = summary {
-        if is_virtual {
-            body.push_str("[Pack Summary]: ");
-        } else {
-            body.push_str("[Memo Note (untrusted)]: ");
-        }
-        body.push_str(s.trim());
-        body.push('\n');
-    }
-
-    let format_rem_note = |rem_sels: &[String]| -> String {
-        if rem_sels.is_empty() {
-            return "... [truncated at max_bytes]\n".to_string();
-        }
-        let mut list = String::new();
-        let mut shown = 0usize;
-        for sel in rem_sels.iter().take(4) {
-            let sep_len = if shown > 0 { 2 } else { 0 };
-            if shown > 0 && list.len() + sep_len + sel.len() > 140 {
-                break;
-            }
-            if shown > 0 {
-                list.push_str(", ");
-            }
-            if sel.len() > 140 {
-                let mut end = 140;
-                while end > 0 && !sel.is_char_boundary(end) {
-                    end -= 1;
-                }
-                list.push_str(&sel[..end]);
-                list.push_str("...");
-            } else {
-                list.push_str(sel);
-            }
-            shown += 1;
-        }
-        let hidden = rem_sels.len().saturating_sub(shown);
-        if hidden > 0 {
-            format!("... [truncated at max_bytes; remaining: {list} (+{hidden} more) — fetch via ctx_symbols]\n")
-        } else {
-            format!("... [truncated at max_bytes; remaining: {list} — fetch via ctx_symbols]\n")
-        }
+    let total = selectors.len();
+    let mode = if raw { "raw" } else { "compact" };
+    let header = |complete: usize, digest: u64| {
+        format!("[pack:{pack_name} @{digest:016x}, {complete}/{total} section(s), {mode}]\n")
     };
+    let capacity = budget.saturating_sub(header(total, 0).len());
+    let mut body = String::with_capacity(capacity.min(8192));
+    let mut summary_complete = true;
+    if let Some(note) = summary {
+        let label = if is_virtual { "[Pack Summary]: " } else { "[Memo Note (untrusted)]: " };
+        if label.len() + note.trim().len() + 1 <= capacity {
+            body.push_str(label);
+            body.push_str(note.trim());
+            body.push('\n');
+        } else {
+            summary_complete = false;
+            let omitted = "[partial: summary omitted]\n";
+            if omitted.len() <= capacity {
+                body.push_str(omitted);
+            }
+        }
+    }
 
-    // Reserve room for the `[pack:...]` header (~96B) plus the capped truncation footer (~224B).
-    let body_cap = budget.saturating_sub(320).max(512);
-    let mut resolved_ok = 0usize;
+    // A complete response pays no footer overhead. Keep the last whole-line
+    // cut that would still fit a continuation if a later selector overflows.
+    let mut complete = 0;
+    let mut checkpoint = None;
+    let mut first_next = String::new();
     for (idx, sel) in selectors.iter().enumerate() {
-        if body.len() >= body_cap {
-            body.push_str(&format_rem_note(&selectors[idx..]));
-            break;
+        let room = capacity - body.len();
+        let later = total - idx - 1;
+        let more = if later == 0 { String::new() } else { format!("; +{later} selector(s)") };
+        let section = resolve_pack_section(svc, ws_root, sel);
+        let next = match &section {
+            Ok(s) if s.end != 0 => format!("{}:{}-{}", s.entry.rel_path, s.first, s.source_end()),
+            Ok(_) => sel.clone(),
+            Err(_) => format!("pack:{pack_name} selector {} (increase max_bytes)", idx + 1),
+        };
+        let footer = format!("... [partial: truncated at max_bytes; next: {next}{more}]\n");
+        if idx == 0 {
+            first_next = next;
         }
-        let Some((file_part, anchor_kind)) = parse_pack_selector(sel) else {
-            continue;
-        };
-        let cand = resolve_input_path(file_part, Some(ws_root));
-        let canon = match admit_file_in_workspace(&cand, ws_root) {
-            Ok(c) => c,
-            Err(e) => {
-                body.push_str(&format!("=== {sel} [{e}] ===\n"));
-                continue;
-            }
-        };
-        if crate::base::security::is_sensitive_path_with_ws(&canon, Some(ws_root), false) {
-            body.push_str(&format!("=== {sel} [REFUSED: sensitive path] ===\n"));
-            continue;
+        if footer.len() <= room {
+            checkpoint = Some((body.len(), complete, footer));
+        } else if idx == 0 && footer.len() <= capacity {
+            checkpoint = Some((0, 0, footer));
         }
-        let Ok(entry) = svc.store.get_full_entry(&canon, Some(ws_root)) else {
-            body.push_str(&format!("=== {sel} [ERROR: unreadable] ===\n"));
-            continue;
-        };
-        let Some(full_text) = entry.content() else {
-            continue;
-        };
-        if contains_known_secret(full_text) {
-            body.push_str(&format!("=== {} [REFUSED: secret material] ===\n", entry.rel_path));
-            continue;
-        }
-        digest_seed.extend_from_slice(&entry.content_hash64.to_le_bytes());
-        digest_seed.extend_from_slice(sel.as_bytes());
-
-        let total_lines = (entry.line_count as usize).max(1);
-        let (s_ln, e_ln, label) = match anchor_kind {
-            PackAnchor::Symbol(q) => {
-                let Some(sym) = entry
-                    .symbols
-                    .iter()
-                    .find(|sym| symbols::symbol_matches_query(&sym.name, q))
-                else {
-                    body.push_str(&format!(
-                        "=== {}#{} [NOT FOUND] ===\n",
-                        entry.rel_path, q
-                    ));
+        match section {
+            Ok(s) => {
+                let rendered = s.render(raw, room, &more);
+                if let Some(tail) = rendered.cut {
+                    checkpoint = Some((body.len(), complete, tail));
+                }
+                if let Some(text) = rendered.text {
+                    body.push_str(&text);
+                    if s.last == s.end {
+                        complete += 1;
+                    }
                     continue;
-                };
-                (
-                    (sym.start_line as usize).max(1),
-                    (sym.end_line as usize).min(total_lines),
-                    format!("{}#{}", entry.rel_path, sym.name),
-                )
+                }
             }
-            PackAnchor::Lines(s, e) => (
-                s.clamp(1, total_lines),
-                e.clamp(s.clamp(1, total_lines), total_lines),
-                format!("{}:{}-{}", entry.rel_path, s, e),
-            ),
-            PackAnchor::Whole => (1, total_lines.min(200), entry.rel_path.to_string()),
-        };
-
-        let mut raw_slice = String::new();
-        for ln in s_ln..=e_ln {
-            raw_slice.push_str(entry.line_slice(ln as u32));
-            raw_slice.push('\n');
+            Err(reason) => {
+                let diagnostic = format!("=== {sel} {reason} ===\n");
+                if diagnostic.len() <= room {
+                    body.push_str(&diagnostic);
+                    continue;
+                }
+            }
         }
-        let ext = canon.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let rendered = if !raw && compact::is_doc_or_config_ext(ext) {
-            compact::compact_text_for_ext(ext, &raw_slice, true)
+        if let Some((keep, count, tail)) = checkpoint {
+            body.truncate(keep);
+            body.push_str(&tail);
+            complete = count;
         } else {
-            raw_slice
-        };
-        let header = format!("=== {label} [L{s_ln}-L{e_ln}] ===\n");
-        let avail = body_cap.saturating_sub(body.len());
-        if header.len() >= avail {
-            body.push_str(&format_rem_note(&selectors[idx..]));
-            break;
+            // Even the first continuation did not fit alongside the summary
+            // and header. Prefer the actionable range to a clipped selector.
+            let hint = format!("[partial] next: {first_next}\n");
+            return Ok(if hint.len() <= budget {
+                hint
+            } else {
+                cap_text("[partial: increase max_bytes]\n", budget)
+            });
         }
-        body.push_str(&header);
-        let rem = avail.saturating_sub(header.len());
-        if rendered.len() <= rem {
-            body.push_str(&rendered);
-            if !rendered.ends_with('\n') {
-                body.push('\n');
-            }
-            resolved_ok += 1;
-        } else {
-            let mut cut = rem;
-            while cut > 0 && !rendered.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            body.push_str(&rendered[..cut]);
-            if !body.ends_with('\n') {
-                body.push('\n');
-            }
-            body.push_str(&format_rem_note(&selectors[idx + 1..]));
-            resolved_ok += 1;
-            break;
-        }
+        break;
     }
 
-    let digest = crate::base::simd::fast_hash64(&digest_seed);
-    if let Some(sk) = session_key.filter(|s| !s.is_empty()) {
-        if svc
-            .broker
-            .packs
-            .check_and_mark_delivered(sk, &ws_norm, pack_name, digest, force)
-        {
-            return Ok(format!(
-                "[UNCHANGED pack:{pack_name} @{digest:016x} ({}B)]\n",
-                body.len()
-            ));
+    // Hash the selector identities, resolved bounds, presentation and actual
+    // bytes. Neither unselected file contents nor the caller's cap is a dependency.
+    let mut scope = format!("{pack_name}\n{mode}\n{}\n", selectors.join("\n")).into_bytes();
+    scope.extend_from_slice(&crate::base::simd::fast_hash64(body.as_bytes()).to_le_bytes());
+    let digest = crate::base::simd::fast_hash64(&scope);
+    let mut out = header(complete, digest);
+    out.push_str(&body);
+    if out.len() > budget {
+        return Ok(cap_text("[partial: increase max_bytes]\n", budget));
+    }
+    if summary_complete && complete == total {
+        if let Some(sk) = session_key.filter(|s| !s.is_empty()) {
+            if svc.broker.packs.check_and_mark_delivered(sk, &ws_norm, pack_name, digest, force) {
+                let hit = format!("[UNCHANGED pack:{pack_name} @{digest:016x} ({}B)]\n", body.len());
+                if hit.len() <= budget {
+                    return Ok(hit);
+                }
+            }
         }
     }
-    let mut final_out = String::with_capacity(body.len() + 96);
-    final_out.push_str(&format!(
-        "[pack:{pack_name} @{digest:016x}, {resolved_ok}/{} section(s){}]\n",
-        selectors.len(),
-        if raw { ", raw" } else { ", compact" }
-    ));
-    final_out.push_str(&body);
-    Ok(final_out)
+    Ok(out)
+}
+
+struct PackSection {
+    entry: std::sync::Arc<crate::store::CachedFile>,
+    label: String,
+    first: usize,
+    last: usize,
+    end: usize,
+}
+
+fn resolve_pack_section(
+    svc: &BrokerService,
+    ws_root: &Path,
+    sel: &str,
+) -> Result<PackSection, String> {
+    let (path, anchor) = parse_pack_selector(sel).ok_or("[ERROR: invalid selector]")?;
+    let canon = admit_file_in_workspace(&resolve_input_path(path, Some(ws_root)), ws_root)
+        .map_err(|e| format!("[{e}]"))?;
+    if crate::base::security::is_sensitive_path_with_ws(&canon, Some(ws_root), false) {
+        return Err("[REFUSED: sensitive path]".into());
+    }
+    let entry = svc.store.get_full_entry(&canon, Some(ws_root)).map_err(|_| "[ERROR: unreadable]")?;
+    if contains_known_secret(entry.content().ok_or("[ERROR: unreadable]")?) {
+        return Err("[REFUSED: secret material]".into());
+    }
+    let total = entry.line_count as usize;
+    let (label, first, last, end) = match anchor {
+        PackAnchor::Symbol(query) => {
+            if let Some(message) = symbols::heading_ambiguity(&entry.symbols, query) {
+                return Err(message);
+            }
+            let sym = entry.symbols.iter()
+                .find(|s| symbols::symbol_matches_selector(s, query))
+                .ok_or("[NOT FOUND]")?;
+            let end = (sym.end_line as usize).min(total);
+            let first = (sym.start_line as usize).max(1);
+            if first > end {
+                return Err("[NOT FOUND] invalid symbol range".into());
+            }
+            (format!("{}#{}", entry.rel_path, sym.name), first, end, end)
+        }
+        PackAnchor::Lines(first, end) => {
+            if total == 0 {
+                return Err("[NOT FOUND] empty file".into());
+            }
+            if first > total {
+                return Err(format!("[NOT FOUND] range starts after EOF at L{total}"));
+            }
+            (format!("{}:{first}-{end}", entry.rel_path), first, end.min(total), end)
+        }
+        PackAnchor::Whole => (entry.rel_path.to_string(), 1, total.min(200), total),
+    };
+    Ok(PackSection { entry, label, first, last, end })
+}
+
+struct RenderedSection {
+    text: Option<String>,
+    cut: Option<String>,
+}
+
+impl PackSection {
+    fn source_end(&self) -> usize {
+        self.end.min(self.entry.line_count as usize)
+    }
+
+    fn render(&self, raw: bool, room: usize, more: &str) -> RenderedSection {
+        use crate::base::simd::{decimal_digits, push_usize};
+
+        if self.end == 0 {
+            let note = format!("=== {} [empty file] ===\n", self.label);
+            return RenderedSection { text: (note.len() <= room).then_some(note), cut: None };
+        }
+        let path = &self.entry.rel_path;
+        let ext = Path::new(path.as_ref()).extension().and_then(|s| s.to_str()).unwrap_or("");
+        let compact_doc = !raw && compact::is_doc_or_config_ext(ext);
+        let header = |last| format!("=== {} [L{}-L{last}] ===\n", self.label, self.first);
+        let footer = |next| format!(
+            "... [partial: truncated at max_bytes; next: {path}:{next}-{}{more}]\n", self.source_end()
+        );
+        let mut heading = header(self.last);
+        if heading.len() > room {
+            return RenderedSection { text: None, cut: None };
+        }
+        let suffix = if self.last == self.end {
+            String::new()
+        } else if self.last < self.entry.line_count as usize {
+            format!("... [partial: 200-line preview; next: {path}:{}-{}]\n", self.last + 1, self.end)
+        } else {
+            format!("... [partial: EOF at L{}, requested L{}]\n", self.last, self.end)
+        };
+        // The two line numbers change as rows are emitted. Everything else
+        // in the candidate header and footer has a fixed byte length.
+        let fixed = header(0).len() + footer(0).len() - 2;
+        let mut rows = String::new();
+        let mut previous = None;
+        let mut cut = None;
+        let mut emit = |ln: usize, line: &str| {
+            let can_cut = match previous {
+                Some(last) => fixed + decimal_digits(last) + decimal_digits(ln) + rows.len() <= room,
+                None => ln != self.first && footer(ln).len() <= room,
+            };
+            if can_cut {
+                cut = Some((rows.len(), previous, ln));
+            }
+            let prefix = if compact_doc { decimal_digits(ln) + 2 } else { 0 };
+            if heading.len() + rows.len() + prefix + line.len() + 1 > room {
+                return false;
+            }
+            if compact_doc {
+                push_usize(&mut rows, ln);
+                rows.push_str(": ");
+            }
+            rows.push_str(line);
+            rows.push('\n');
+            previous = Some(ln);
+            true
+        };
+        let fits = if compact_doc {
+            let lines: Vec<_> = (self.first..=self.last)
+                .map(|ln| (ln, self.entry.line_slice(ln as u32)))
+                .collect();
+            compact::compact_lines_for_ext(ext, &lines, false).iter().all(|(ln, line)| emit(*ln, line))
+        } else {
+            (self.first..=self.last).all(|ln| emit(ln, self.entry.line_slice(ln as u32)))
+        };
+        let cut = cut.map(|(keep, last, next)| {
+            let mut tail = last.map_or_else(String::new, header);
+            tail.push_str(&rows[..keep]);
+            tail.push_str(&footer(next));
+            tail
+        });
+        let text = (fits && heading.len() + rows.len() + suffix.len() <= room).then(|| {
+            heading.push_str(&rows);
+            heading.push_str(&suffix);
+            heading
+        });
+        RenderedSection { text, cut }
+    }
 }
 
 enum PackAnchor<'a> {
@@ -715,7 +810,10 @@ pub fn op_status(svc: &BrokerService) -> Json {
     let capsules = svc.broker.capsules.status();
     let used = svc.store.used_ram_bytes();
     let wmode = crate::base::mode::current_write_mode(None);
+    let mode = if svc.is_daemon { "daemon" } else { "inproc_degraded" };
     Json::obj(vec![
+        ("version", Json::Str(crate::install::update::CURRENT_VERSION.to_string())),
+        ("mode", Json::Str(mode.to_string())),
         (
             "build_flavor",
             Json::Str(crate::base::ext::policy().build_flavor().to_string()),
@@ -770,6 +868,162 @@ mod pack_cap_tests {
     use super::*;
     use crate::rpc::execute_request;
     use std::fs;
+
+    fn pack_workspace(label: &str) -> (BrokerService, PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "ctx-pack-{label}-{}-{}", std::process::id(), crate::store::now_ms_u64()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let svc = BrokerService::new_ephemeral_inproc(dir.join("snap.bin"));
+        let root = svc.allowlist.register_hint(&dir, true).unwrap();
+        assert_eq!(root, fs::canonicalize(&dir).unwrap());
+        let key = shared_repo_key(&root);
+        (svc, root, key)
+    }
+
+    #[test]
+    fn markdown_pack_tracks_source_lines_selected_content_and_render_mode() {
+        let (svc, root, key) = pack_workspace("markdown");
+        let path = root.join("план.md");
+        let source = format!(
+            "## Решения\nготово\n<!-- hidden -->\n{}\n## Дальше\nextra", "д".repeat(300)
+        );
+        fs::write(&path, &source).unwrap();
+        svc.broker.packs.put_pack(
+            &key, "scope", vec!["план.md#Решения".into()], None, "test",
+        ).unwrap();
+        let get = |cap, force, raw| materialize_pack_for_workspace(
+            &svc, &root, "scope", Some("worker"), force, raw, cap,
+        ).unwrap();
+        let first = get(256, false, false);
+        assert!(first.len() <= 256 && first.contains("0/1 section(s)"), "{first}");
+        assert!(first.contains("[L1-L2]") && first.contains("2: готово"), "{first}");
+        assert!(first.contains("next: план.md:4-4"), "{first}");
+        assert_eq!(get(256, false, false), first);
+        let full = get(4096, false, false);
+        assert!(full.contains("1/1 section(s)") && full.contains("4: дд"), "{full}");
+        assert!(!full.contains("hidden") && !full.contains("extra"));
+        assert!(get(full.len(), false, false).starts_with("[UNCHANGED pack:"));
+        assert_eq!(get(full.len(), true, false), full);
+        assert_eq!(get(256, true, false), first);
+        fs::write(&path, format!("{source} outside the selected section")).unwrap();
+        assert!(get(8192, false, false).starts_with("[UNCHANGED pack:"));
+        fs::write(&path, source.replace("готово", "изменено")).unwrap();
+        assert!(get(4096, false, false).contains("изменено"));
+        let raw = get(4096, false, true);
+        assert!(raw.contains("<!-- hidden -->") && raw.contains(", raw]"), "{raw}");
+        assert!(get(4096, false, true).starts_with("[UNCHANGED pack:"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_file_has_no_valid_line_range_but_is_a_complete_whole_file() {
+        let (svc, root, key) = pack_workspace("empty");
+        fs::write(root.join("empty.rs"), "").unwrap();
+        for (name, selector) in [("range", "empty.rs:1-1"), ("whole", "empty.rs")] {
+            svc.broker.packs.put_pack(&key, name, vec![selector.into()], None, "test").unwrap();
+        }
+        let get = |name, budget| materialize_pack_for_workspace(
+            &svc, &root, name, Some("worker"), false, false, budget,
+        ).unwrap();
+        let missing = get("range", 512);
+        assert!(missing.contains("[NOT FOUND] empty file") && missing.contains("0/1 section(s)"));
+        assert!(!missing.contains("[L1-") && !missing.contains("next:"));
+        assert_eq!(get("range", 512), missing);
+        let small = get("whole", 64);
+        assert!(small.len() <= 64 && !small.contains("empty.rs:1-0"), "{small}");
+        let whole = get("whole", 512);
+        assert!(whole.contains("1/1 section(s)") && whole.ends_with("=== empty.rs [empty file] ===\n"));
+        assert!(!whole.contains("[L1-"));
+        assert!(get("whole", 512).starts_with("[UNCHANGED pack:"));
+        fs::write(root.join("empty.rs"), "first line").unwrap();
+        assert!(get("range", 512).contains("first line"));
+        assert!(get("whole", 512).contains("first line"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compact_pack_continuation_skips_hidden_prefix_and_stops_at_eof() {
+        let (svc, root, key) = pack_workspace("continuation");
+        fs::write(root.join("doc.md"), format!("<!-- hidden -->\n{}\nlast", "x".repeat(400))).unwrap();
+        svc.broker.packs.put_pack(
+            &key, "overshoot", vec!["doc.md:1-99".into()], None, "test",
+        ).unwrap();
+        let get = |budget| materialize_pack_for_workspace(
+            &svc, &root, "overshoot", Some("worker"), false, false, budget,
+        ).unwrap();
+        let preview = get(200);
+        assert!(preview.contains("next: doc.md:2-3") && !preview.contains("[L1-"), "{preview}");
+        assert_eq!(get(200), preview);
+        let full = get(1024);
+        assert!(full.contains("partial: EOF at L3") && full.contains("0/1 section(s)"), "{full}");
+        assert_eq!(get(1024), full);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pack_repeats_partial_ranges_whole_file_previews_and_selector_errors() {
+        let (svc, root, key) = pack_workspace("partial");
+        let numbered = (1..=205).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        fs::write(root.join("long.rs"), numbered).unwrap();
+        fs::write(root.join("short.rs"), "one\ntwo").unwrap();
+        fs::write(root.join("notes.md"), "## Раздел\nfirst\n## Раздел\nsecond").unwrap();
+        fs::write(root.join("private.rs"), "-----BEGIN PRIVATE KEY-----\nnever expose").unwrap();
+        svc.broker.packs.put_pack(&key, "mixed", vec![
+            "long.rs".into(), "long.rs:201-205".into(), "short.rs:2-10".into(),
+            "short.rs:3-10".into(), "notes.md#Раздел".into(), "notes.md#missing".into(),
+            "private.rs".into(),
+        ], None, "test").unwrap();
+        let get = |budget| materialize_pack_for_workspace(
+            &svc, &root, "mixed", Some("worker"), false, false, budget,
+        ).unwrap();
+        let output = get(4096);
+        assert_eq!(get(4096), output);
+        for expected in [
+            "1/7 section(s)", "next: long.rs:201-205", "line 205", "partial: EOF at L2",
+            "range starts after EOF", "[AMBIGUOUS]", "notes.md#missing [NOT FOUND]",
+            "[REFUSED: secret material]",
+        ] {
+            assert!(output.contains(expected), "{expected} missing from {output}");
+        }
+        assert!(!output.contains("first") && !output.contains("never expose"));
+        let short = get(300);
+        let last = short.lines().filter_map(|line| line.strip_prefix("line ")).last().unwrap();
+        assert!(short.contains(&format!("next: long.rs:{}-205", last.parse::<usize>().unwrap() + 1)));
+        for budget in [1, 48, 128, 256, 1000, output.len() - 1] {
+            let text = get(budget);
+            assert!(text.len() <= budget && !text.starts_with("[UNCHANGED"), "{text}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pack_summary_and_every_footer_fit_the_requested_budget() {
+        let (svc, root, key) = pack_workspace("summary");
+        fs::write(root.join("short.rs"), "one\ntwo\nthree").unwrap();
+        let summary = "я".repeat(2048);
+        svc.broker.packs.put_pack(
+            &key, "long-note", vec!["short.rs:1-3".into()], Some(&summary), "test",
+        ).unwrap();
+        let get = |budget| materialize_pack_for_workspace(
+            &svc, &root, "long-note", Some("worker"), false, false, budget,
+        ).unwrap();
+        let preview = get(256);
+        assert!(preview.contains("summary omitted") && preview.contains("three"), "{preview}");
+        assert_eq!(preview, get(256));
+        let full = materialize_pack_for_workspace(
+            &svc, &root, "long-note", None, false, false, 8192,
+        ).unwrap();
+        assert!(full.contains(&summary));
+        for budget in [0, 1, 48, 96, 153, 700, 4096, full.len() - 1] {
+            let text = get(budget);
+            assert!(text.len() <= budget, "{} > {budget}", text.len());
+            assert_eq!(text, get(budget));
+        }
+        assert_eq!(get(full.len()), full);
+        assert!(get(8192).starts_with("[UNCHANGED pack:"));
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn pack_get_and_agy_cli_outline_strictly_stay_within_budget() {

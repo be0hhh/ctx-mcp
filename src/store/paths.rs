@@ -238,7 +238,7 @@ pub fn translate_host_path_str(raw: &str) -> Option<PathBuf> {
         let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
         let norm = trimmed.replace('\\', "/");
         for prefix in ["//wsl.localhost/", "//wsl$/"] {
-            if norm.len() > prefix.len() && norm[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            if norm.len() > prefix.len() && norm.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)) {
                 let after = &norm[prefix.len()..];
                 if let Some((_distro, rest)) = after.split_once('/') {
                     return Some(PathBuf::from(format!("/{}", rest.trim_start_matches('/'))));
@@ -280,7 +280,7 @@ pub fn restore_caller_path_style(raw_original: &str, resolved: &Path) -> String 
         let use_backslash = trimmed.contains('\\');
         let norm = trimmed.replace('\\', "/");
         for prefix in ["//wsl.localhost/", "//wsl$/"] {
-            if norm.len() > prefix.len() && norm[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            if norm.len() > prefix.len() && norm.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)) {
                 let raw_prefix = &trimmed[..prefix.len()];
                 let after = &norm[prefix.len()..];
                 let distro = after.split('/').next().unwrap_or("");

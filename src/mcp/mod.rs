@@ -511,7 +511,11 @@ fn invoke_mcp_tool(
     let reply = call_daemon_or_inproc(rpc_req);
     if reply.get_bool("ok") == Some(true) {
         if let Some(text) = reply.get_str("text") {
-            if !mcp_session.is_empty() {
+            // Keep byte-bounded pack and capsule responses intact. The
+            // pending notice can accompany a later, unbounded tool result.
+            if !mcp_session.is_empty() && name != "ctx_capsule"
+                && !(name == "ctx_memo" && args.get_str("action") == Some("pack_get"))
+            {
                 if let Some(notice) = pending_update_notice_once(&mcp_session) {
                     let mut combined = String::with_capacity(text.len() + notice.len() + 2);
                     combined.push_str(text);

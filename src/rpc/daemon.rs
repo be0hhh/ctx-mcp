@@ -2,7 +2,7 @@
 //! reusable per-worker read buffers (zero `try_clone()` / `BufReader` malloc), and
 //! starvation-free bounded keep-alive (`MAX_KEEPALIVE_WAITERS = WORKER_THREADS >> 2`).
 
-use super::client::{try_send_fresh, SendOutcome};
+use super::client::{try_send_fresh, SendOutcome, SHUTDOWN_IF_IDLE};
 use super::{
     daemon_info_path, error_reply, read_daemon_info, write_daemon_info, BrokerService,
 };
@@ -14,7 +14,7 @@ use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::Duration;
 
@@ -33,6 +33,7 @@ pub(super) struct AcceptQueue {
     items: Mutex<VecDeque<TcpStream>>,
     cv: Condvar,
     queued_count: AtomicUsize,
+    admission: RwLock<()>,
 }
 
 impl AcceptQueue {
@@ -41,7 +42,21 @@ impl AcceptQueue {
             items: Mutex::new(VecDeque::with_capacity(MAX_ACCEPT_QUEUE)),
             cv: Condvar::new(),
             queued_count: AtomicUsize::new(0),
+            admission: RwLock::new(()),
         }
+    }
+
+    // Hold a shared permit through the response flush, never through an idle
+    // keep-alive read. Shutdown claims exclusive admission in one operation.
+    fn admit(&self, svc: &BrokerService) -> Option<RwLockReadGuard<'_, ()>> {
+        let permit = self.admission.try_read().ok()?;
+        (!svc.shutting_down.load(Ordering::Acquire)).then_some(permit)
+    }
+
+    fn close_if_idle(&self, svc: &BrokerService) -> Option<RwLockWriteGuard<'_, ()>> {
+        let permit = self.admission.try_write().ok()?;
+        (!svc.shutting_down.load(Ordering::Acquire)
+            && self.queued_count.load(Ordering::Relaxed) == 0).then_some(permit)
     }
 
     #[cfg(test)]
@@ -241,23 +256,23 @@ pub fn run_daemon_forever() -> Result<(), String> {
     let bg_svc = Arc::clone(&service);
     let bg_queue = Arc::clone(&queue);
     let info_file = daemon_info_path();
+    let mut restart = false;
     thread::spawn(move || loop {
-        thread::sleep(Duration::from_secs(30));
-        let _ = bg_svc.store.save_snapshot_if_dirty(false);
-        let idle = now_ms_u64().saturating_sub(bg_svc.last_active_ms.load(Ordering::Relaxed));
-        if idle > IDLE_SHUTDOWN_MS {
-            let _ = bg_svc.store.save_snapshot_if_dirty(true);
-            let _ = fs::remove_file(&info_file);
-            std::process::exit(0);
+        thread::sleep(if restart { Duration::from_millis(250) } else { Duration::from_secs(30) });
+        let idle = || now_ms_u64().saturating_sub(bg_svc.last_active_ms.load(Ordering::Relaxed)) > IDLE_SHUTDOWN_MS;
+        if !restart {
+            let Some(_permit) = bg_queue.admit(&bg_svc) else { continue };
+            let _ = bg_svc.store.save_snapshot_if_dirty(false);
+            restart = !idle() && crate::install::update::daemon_housekeeping_update_tick();
+            if !restart && !idle() { continue; }
         }
-        if crate::install::update::daemon_housekeeping_update_tick() {
-            bg_svc.shutting_down.store(true, Ordering::Release);
-            bg_queue.cv.notify_all();
-            let _ = bg_svc.store.save_snapshot_if_dirty(true);
-            let _ = fs::remove_file(&info_file);
-            thread::sleep(Duration::from_millis(250));
-            std::process::exit(0);
-        }
+        let Some(_closed) = bg_queue.close_if_idle(&bg_svc) else { continue };
+        if !restart && !idle() { continue; }
+        let _ = bg_svc.store.save_snapshot_if_dirty(true);
+        let _ = fs::remove_file(&info_file);
+        bg_svc.shutting_down.store(true, Ordering::Release);
+        bg_queue.cv.notify_all();
+        std::process::exit(0);
     });
 
     for incoming in listener.incoming() {
@@ -293,6 +308,11 @@ pub fn run_daemon_forever() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn reply_busy(stream: &mut TcpStream) {
+    let reply = error_reply("daemon_busy", "ctx daemon has active requests or is shutting down", true);
+    let _ = writeln!(stream, "{}", reply.to_json_string());
 }
 
 fn handle_client(
@@ -365,20 +385,39 @@ fn handle_client(
             return;
         }
 
-        if req.get_str("op") == Some("shutdown") {
-            svc.shutting_down.store(true, Ordering::Relaxed);
-            queue.cv.notify_all();
-            let _ = svc.store.save_snapshot_if_dirty(true);
-            let _ = fs::remove_file(daemon_info_path());
-            let ok = Json::obj(vec![("ok", Json::Bool(true))]).to_json_string() + "\n";
+        if matches!(req.get_str("op"), Some("shutdown" | SHUTDOWN_IF_IDLE)) {
+            let Some(_closed) = queue.close_if_idle(svc) else {
+                reply_busy(&mut stream);
+                return;
+            };
+            if exit_on_shutdown {
+                let saved = svc.store.save_snapshot_if_dirty(true)
+                    .and_then(|_| fs::remove_file(daemon_info_path()).map_err(|e| e.to_string()));
+                if let Err(error) = saved {
+                    let reply = error_reply("shutdown_failed", &error, true);
+                    let _ = writeln!(stream, "{}", reply.to_json_string());
+                    return;
+                }
+            }
+            let ok = Json::obj(vec![
+                ("ok", Json::Bool(true)),
+                (SHUTDOWN_IF_IDLE, Json::Bool(true)),
+            ]).to_json_string() + "\n";
             let _ = stream.write_all(ok.as_bytes());
             let _ = stream.flush();
+            // The accept loop may return as soon as it sees this flag.
+            svc.shutting_down.store(true, Ordering::Release);
+            queue.cv.notify_all();
             if exit_on_shutdown {
                 std::process::exit(0);
             }
             return;
         }
 
+        let Some(_permit) = queue.admit(svc) else {
+            reply_busy(&mut stream);
+            return;
+        };
         let reply = super::execute_request_arc(svc, &req);
         let mut out = reply.to_json_string();
         out.push('\n');
@@ -407,4 +446,92 @@ pub(super) fn handle_client_for_test(
         read_buf,
         false,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpc::{client::request_idle_shutdown, DaemonInfo};
+    use std::io::{BufRead, BufReader};
+    use std::time::Instant;
+
+    fn round_trip<T>(
+        svc: &Arc<BrokerService>,
+        queue: &AcceptQueue,
+        send: impl FnOnce(&DaemonInfo) -> T,
+    ) -> T {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let info = DaemonInfo {
+            port: listener.local_addr().unwrap().port(),
+            token: "0123456789abcdef0123456789abcdef".into(),
+            pid: 1,
+        };
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let (stream, _) = listener.accept().unwrap();
+                handle_client_for_test(stream, svc, &info.token, queue, &AtomicUsize::new(0), &mut Vec::new());
+            });
+            send(&info)
+        })
+    }
+
+    #[test]
+    fn shutdown_requires_idle_and_closes_admission_before_acknowledging() {
+        let dir = std::env::temp_dir().join(format!("ctx-idle-{}-{}", std::process::id(), now_ms_u64()));
+        fs::create_dir_all(&dir).unwrap();
+        let svc = Arc::new(BrokerService::new_ephemeral_inproc(dir.join("snap.bin")));
+        let root = svc.allowlist.register_hint(&dir, true).unwrap();
+        let queue = AcceptQueue::new();
+        let edit = Json::obj(vec![
+            ("op", Json::Str("edit".into())),
+            ("cwd", Json::Str(root.to_string_lossy().into_owned())),
+            ("dry_run", Json::Bool(true)),
+            ("creates", Json::Arr(vec![Json::obj(vec![
+                ("path", Json::Str("example.rs".into())),
+                ("content", Json::Str("fn example() {}\n".into())),
+            ])])),
+        ]);
+        let lock = svc.workspace_write_lock(&root).unwrap();
+        let held = lock.lock().unwrap();
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| round_trip(&svc, &queue, |info| try_send_fresh(info, &edit)));
+            // The lock map and this test hold two references. A third means
+            // the real edit handler has reached the workspace write lock.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Arc::strong_count(&lock) < 3 {
+                assert!(!worker.is_finished() && Instant::now() < deadline, "edit never reached lock");
+                thread::yield_now();
+            }
+            let error = round_trip(&svc, &queue, request_idle_shutdown).unwrap_err();
+            assert!(error.contains("busy"), "{error}");
+            assert!(!svc.shutting_down.load(Ordering::Acquire));
+            drop(held);
+            assert!(matches!(worker.join().unwrap(), SendOutcome::Reply(r) if r.get_bool("ok") == Some(true)));
+        });
+        round_trip(&svc, &queue, request_idle_shutdown).unwrap();
+        assert!(svc.shutting_down.load(Ordering::Acquire));
+        assert!(queue.admit(&svc).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn binary_install_never_sends_legacy_shutdown_or_accepts_an_unqualified_ok() {
+        for ok in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let info = DaemonInfo {
+                port: listener.local_addr().unwrap().port(),
+                token: "0123456789abcdef0123456789abcdef".into(),
+                pid: 1,
+            };
+            let legacy = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                assert_eq!(json::parse(&line).unwrap().get_str("op"), Some("shutdown_if_idle"));
+                writeln!(stream, "{}", Json::obj(vec![("ok", Json::Bool(ok))]).to_json_string()).unwrap();
+            });
+            assert!(request_idle_shutdown(&info).is_err());
+            legacy.join().unwrap();
+        }
+    }
 }

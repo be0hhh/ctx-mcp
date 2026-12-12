@@ -2,7 +2,7 @@ use super::compact::{compact_lines_for_ext, is_doc_or_config_ext};
 use super::{is_safe_shorthand_candidate, DEFAULT_READ_MAX_BYTES};
 use crate::base::security::is_sensitive_path;
 use crate::base::simd::{decimal_digits, line_hash3, push_usize};
-use crate::parser::{SymbolKind, SymbolSpan};
+use crate::parser::{SymbolKind, SymbolSpan, MAX_MARKDOWN_HEADING_BYTES};
 use crate::rpc::BrokerService;
 use crate::store::{is_multimodal_or_binary_ext, resolve_input_path, RamStore};
 use std::collections::HashSet;
@@ -32,8 +32,11 @@ impl KindFilter {
     }
 }
 
-fn parse_kind_filter(raw: &str) -> (Option<KindFilter>, &str) {
+fn parse_kind_filter<'a>(raw: &'a str, symbols: &[SymbolSpan]) -> (Option<KindFilter>, &'a str) {
     let t = raw.trim();
+    if symbols.first().is_some_and(|s| is_markdown_heading(s.kind)) {
+        return (None, t);
+    }
     if let Some((prefix, rest)) = t.split_once(':') {
         if !rest.starts_with(':') && !rest.trim().is_empty() {
             let filter = match prefix.trim().to_ascii_lowercase().as_str() {
@@ -71,20 +74,19 @@ fn is_primary_type_kind(kind: SymbolKind) -> bool {
     )
 }
 
-fn split_owner_member(query: &str) -> Option<(&str, &str)> {
-    let (owner, member) = match (query.rfind("::"), query.rfind('.')) {
-        (Some(ci), Some(di)) => {
-            if ci >= di {
-                (&query[..ci], &query[ci + 2..])
-            } else {
-                (&query[..di], &query[di + 1..])
-            }
-        }
-        (Some(ci), None) => (&query[..ci], &query[ci + 2..]),
-        (None, Some(di)) => (&query[..di], &query[di + 1..]),
-        (None, None) => return None,
+pub(crate) fn split_last_qual(query: &str) -> (Option<&str>, &str) {
+    let (owner, member) = match (query.rsplit_once("::"), query.rsplit_once('.')) {
+        (Some(colon), Some(dot)) if dot.0.len() > colon.0.len() => dot,
+        (Some(colon), _) => colon,
+        (None, Some(dot)) => dot,
+        (None, None) => return (None, query),
     };
-    let owner = owner.rsplit("::").next().unwrap_or(owner).trim();
+    (Some(owner), member)
+}
+
+fn split_owner_member(query: &str) -> Option<(&str, &str)> {
+    let (owner, member) = split_last_qual(query);
+    let owner = owner?.rsplit("::").next()?.trim();
     let member = member.trim();
     (!owner.is_empty() && !member.is_empty()).then_some((owner, member))
 }
@@ -118,8 +120,9 @@ fn symbol_matches_in_file(
             return false;
         }
     }
-    if symbol_matches_query(&sym.name, query) {
-        return true;
+    let direct = symbol_matches_selector(sym, query);
+    if direct || is_markdown_heading(sym.kind) {
+        return direct;
     }
     if let Some((owner, member)) = split_owner_member(query) {
         if symbol_matches_query(&sym.name, member)
@@ -144,27 +147,52 @@ fn ext_lower_buf<'a>(path: &Path, buf: &'a mut [u8; 16]) -> &'a str {
     std::str::from_utf8(&buf[..raw.len()]).unwrap_or("")
 }
 
+fn strip_query_suffix<'a>(name: &'a str, query: &str, ci: bool) -> Option<&'a str> {
+    if !ci {
+        return name.strip_suffix(query);
+    }
+    let (prefix, suffix) = name.split_at_checked(name.len().checked_sub(query.len())?)?;
+    suffix.eq_ignore_ascii_case(query).then_some(prefix)
+}
+
+pub(crate) fn has_qual_suffix(name: &str, query: &str, ci: bool) -> bool {
+    strip_query_suffix(name, query, ci)
+        .is_some_and(|prefix| prefix.ends_with("::") || prefix.ends_with('.'))
+}
+
 pub(super) fn symbol_matches_query(sym_name: &str, query: &str) -> bool {
-    if sym_name == query || sym_name.eq_ignore_ascii_case(query) {
-        return true;
+    sym_name.eq_ignore_ascii_case(query)
+        || has_qual_suffix(sym_name, query, true)
+        || sym_name
+            .strip_suffix(']')
+            .and_then(|name| strip_query_suffix(name, query, true))
+            .is_some_and(|prefix| prefix.ends_with('['))
+}
+
+pub(crate) fn is_markdown_heading(kind: SymbolKind) -> bool {
+    matches!(kind, SymbolKind::H1 | SymbolKind::H2 | SymbolKind::H3 | SymbolKind::H4)
+}
+
+pub(crate) fn symbol_matches_selector(sym: &SymbolSpan, query: &str) -> bool {
+    if is_markdown_heading(sym.kind) {
+        query.len() <= MAX_MARKDOWN_HEADING_BYTES && sym.name.as_ref() == query
+    } else {
+        symbol_matches_query(&sym.name, query)
     }
-    if sym_name.len() > query.len() {
-        let split = sym_name.len() - query.len();
-        if sym_name[split..].eq_ignore_ascii_case(query) {
-            if sym_name[..split].ends_with("::") || sym_name[..split].ends_with('.') {
-                return true;
-            }
-        }
-        if sym_name.ends_with(']') && sym_name.len() >= query.len() + 2 {
-            let inner_start = sym_name.len() - 1 - query.len();
-            if sym_name.as_bytes()[inner_start.saturating_sub(1)] == b'['
-                && sym_name[inner_start..sym_name.len() - 1].eq_ignore_ascii_case(query)
-            {
-                return true;
-            }
-        }
+}
+
+pub(crate) fn heading_ambiguity(symbols: &[SymbolSpan], query: &str) -> Option<String> {
+    // The Markdown parser emits only H1–H4. Keep code overloads and impls intact.
+    if !is_markdown_heading(symbols.first()?.kind) {
+        return None;
     }
-    false
+    let mut hits = symbols.iter().filter(|s| symbol_matches_selector(s, query));
+    let (first, second) = (hits.next()?, hits.next()?);
+    let more = if hits.next().is_some() { ", …" } else { "" };
+    Some(format!(
+        "[AMBIGUOUS] Markdown headings at L{}-L{}, L{}-L{}{}. Select a line range with ctx_read.",
+        first.start_line, first.end_line, second.start_line, second.end_line, more
+    ))
 }
 
 enum AutoOutlineOutcome {
@@ -297,7 +325,6 @@ pub fn op_symbols_with_options(
         let Some((raw_path, sym_query)) = req.split_once('#') else {
             continue;
         };
-        let (kind_filter, query) = parse_kind_filter(sym_query);
         let mut resolved = resolve_input_path(raw_path, cwd);
         if !resolved.exists()
             && is_safe_shorthand_candidate(raw_path)
@@ -314,6 +341,7 @@ pub fn op_symbols_with_options(
                     for cand in &found {
                         if let Ok((cf, wr)) = svc.allowlist.admit_file(cand, cwd) {
                             if let Ok(entry) = svc.store.get_outline_entry(&cf, Some(&wr)) {
+                                let (kind_filter, query) = parse_kind_filter(sym_query, &entry.symbols);
                                 let has_sym = entry.symbols.iter().any(|s| {
                                     symbol_matches_in_file(&entry.symbols, s, query, kind_filter)
                                 });
@@ -352,6 +380,11 @@ pub fn op_symbols_with_options(
                 let mut ext_buf = [0u8; 16];
                 let ext = ext_lower_buf(&canon, &mut ext_buf);
                 let compact_doc = !hashes && !raw && is_doc_or_config_ext(ext);
+                let (kind_filter, query) = parse_kind_filter(sym_query, &entry.symbols);
+                if let Some(reason) = heading_ambiguity(&entry.symbols, query) {
+                    out.push_str(&format!("=== {}#{query} {reason} ===\n", entry.rel_path));
+                    continue;
+                }
                 let raw_matches: Vec<&SymbolSpan> = entry
                     .symbols
                     .iter()
@@ -551,6 +584,101 @@ pub fn op_symbols_with_options(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn query_suffix_checks_utf8_boundaries_and_keeps_qualified_and_array_names() {
+        assert!(!symbol_matches_query("Приёмка", "x"));
+        assert!(!symbol_matches_query("поля[ключ]", "x"));
+        assert!(!symbol_matches_query("контекст", "текст"));
+        assert!(symbol_matches_query("Модуль::Тип::Read", "Тип::read"));
+        assert!(symbol_matches_query("данные.Цена", "Цена"));
+        assert!(symbol_matches_query("данные[ПолеABC]", "Полеabc"));
+        assert!(!symbol_matches_query("данные[ПолеABC]", "abc"));
+        assert_eq!(split_last_qual("Модуль::Тип.Read"), (Some("Модуль::Тип"), "Read"));
+        assert_eq!(split_last_qual("Модуль.Тип::Read"), (Some("Модуль.Тип"), "Read"));
+    }
+
+    #[test]
+    fn long_markdown_plan_selects_headings_and_reports_duplicate_ranges() {
+        let ws = std::env::temp_dir().join(format!(
+            "ctx-plan-{}-{}", std::process::id(), crate::store::now_ms_u64()
+        ));
+        fs::create_dir_all(ws.join("планы")).unwrap();
+        let mut plan = String::from(concat!(
+            "# Большой план\n## Решения\nвыбор\n### Контракты\nусловия\n",
+            "#### W3 — CTX\nкод\n````markdown\n## Приёмка\n```\n````\n",
+            "## Повтор\nпервая версия\n## Повтор\nвторая версия\n## Шаги\n",
+        ));
+        plan.push_str(&"операция\n".repeat(300));
+        plan.push_str("## Приёмка\nготово\n");
+        fs::write(ws.join("планы/plan.md"), plan).unwrap();
+        let svc = BrokerService::new_ephemeral_inproc(ws.join("snapshot"));
+        svc.allowlist.register_hint(&ws, true).unwrap();
+        let section = |heading: &str| {
+            op_symbols(&svc, &[format!("планы/plan.md#{heading}")], 4096, true, None, Some(&ws), false)
+                .unwrap()
+        };
+        for (heading, expected) in [
+            ("Большой план", "1: # Большой план"),
+            ("Решения", "3: выбор"),
+            ("Контракты", "5: условия"),
+            ("W3 — CTX", "9: ## Приёмка"),
+        ] {
+            let body = section(heading);
+            assert!(body.contains(expected), "{body}");
+        }
+        let last = section("Приёмка");
+        assert!(last.contains("317: ## Приёмка") && last.contains("318: готово"), "{last}");
+        assert!(!last.contains("операция"));
+        let duplicate = section("Повтор");
+        assert!(duplicate.contains("[AMBIGUOUS]") && duplicate.contains("L12-L13, L14-L15"), "{duplicate}");
+        assert!(!duplicate.contains("версия"));
+        fs::remove_dir_all(&ws).unwrap();
+    }
+
+    #[test]
+    fn markdown_selects_full_headings_without_code_or_array_suffix_matching() {
+        let ws = std::env::temp_dir().join(format!(
+            "ctx-heading-{}-{}", std::process::id(), crate::store::now_ms_u64()
+        ));
+        fs::create_dir(&ws).unwrap();
+        let prefix = "Проектирование и проверка точного сопоставления заголовков";
+        assert!(prefix.len() > 80);
+        let plan = format!(
+            "## {prefix} А\nпервая\n## {prefix} Б\nвторая\n\
+             ## A.Done\nточка\n## B::Done\nобласть\n## list[Done]\nмассив\n\
+             ## Done\nитог\n## impl:  Решения\nбуквально\n"
+        );
+        fs::write(ws.join("plan.md"), plan).unwrap();
+        let svc = BrokerService::new_ephemeral_inproc(ws.join("snapshot"));
+        svc.allowlist.register_hint(&ws, true).unwrap();
+        let section = |heading: &str| {
+            op_symbols(&svc, &[format!("plan.md#{heading}")], 4096, false, None, Some(&ws), false)
+                .unwrap()
+        };
+        let long = section(&format!("{prefix} Б"));
+        assert!(long.contains("4: вторая") && !long.contains("первая"), "{long}");
+        let done = section("Done");
+        assert!(done.contains("12: итог") && !done.contains("точка"), "{done}");
+        assert!(section("done").contains("[NOT FOUND]"));
+        assert!(section("A.Done").contains("6: точка"));
+        assert!(section("impl:  Решения").contains("14: буквально"));
+        fs::remove_dir_all(&ws).unwrap();
+    }
+
+    #[test]
+    fn same_named_code_overloads_still_return_both_bodies() {
+        let ws = std::env::temp_dir().join(format!(
+            "ctx-overloads-{}-{}", std::process::id(), crate::store::now_ms_u64()
+        ));
+        fs::create_dir(&ws).unwrap();
+        fs::write(ws.join("load.cpp"), "int load(int a) { return 1; }\nint load(long b) { return 2; }\n").unwrap();
+        let svc = BrokerService::new_ephemeral_inproc(ws.join("snapshot"));
+        svc.allowlist.register_hint(&ws, true).unwrap();
+        let body = op_symbols(&svc, &["load.cpp#load".into()], 4096, false, None, Some(&ws), false).unwrap();
+        assert!(body.contains("return 1;") && body.contains("return 2;"), "{body}");
+        fs::remove_dir_all(&ws).unwrap();
+    }
 
     #[test]
     fn op_symbols_hashes_formats_line_anchors_and_preserves_plain_output() {

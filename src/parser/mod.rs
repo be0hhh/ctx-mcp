@@ -13,6 +13,10 @@ pub use clean::build_cleaned_code_buffer_for_ext;
 
 use std::path::Path;
 
+// A full heading can fill the selector budget. Keep oversized outline previews
+// distinguishable from every addressable heading, including literal ellipses.
+pub(crate) const MAX_MARKDOWN_HEADING_BYTES: usize = 256;
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SymbolKind {

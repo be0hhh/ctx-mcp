@@ -46,6 +46,30 @@ ctx update
 The installer configures Antigravity, Codex, and Claude Code automatically.
 For manual configs, flags, and CLI usage, see [setup/README.md](setup/README.md).
 
+## Updating a binary and sharing context
+
+Run `./ctx install --binary-only` from the desired build to replace only the
+managed executable and its checksum and version stamps. Add `--check` to inspect
+without writing. The installer leaves client settings, hooks, targets, PATH
+and bridges alone. If the daemon cannot stop gracefully, resolve the busy
+session and retry. A legacy daemon cannot confirm an idle shutdown. In that
+case, let all requests finish, use the old client's normal `ctx shutdown`
+while clients are quiescent, then repeat the install.
+Run `ctx status` after installation. Its top-level
+`version`, `build_flavor` and `mode` identify the responding service.
+A missing, degraded or mismatched daemon returns a nonzero exit status.
+The nested update information belongs to the client.
+
+For long Markdown plans, request a unique heading with
+`ctx sym 'plan.md#Decisions'`. Share exact sections with
+`ctx memo pack design -- 'plan.md#Decisions' 'src/main.rs:1-30'`.
+Startup and capsule previews leave `ctx memo pack-get design` available.
+Follow a partial result at the reported line or request a larger budget.
+Use `--force` to repeat a full delivery and `--raw` for source formatting.
+Optional `pack --diff` includes changed and untracked files under the
+current directory. It uses rename destinations and reports skipped paths.
+In a shared worktree prefer explicit selectors to keep unrelated edits out.
+
 ## Savings at a Glance (Native vs CTX `v2.5.0`)
 
 Measured across 5 models in two-turn **Cold → Warm** sessions (`30/30` exact `file:line`, `0` errors):
