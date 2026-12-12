@@ -223,6 +223,31 @@ jobs:
           GOBIN="$sdk/bin" go install github.com/go-task/task/v3/cmd/task@v3.40.1
           cargo install --root "$sdk" --locked --version 1.38.0 just
           echo "$sdk/bin" >> "$GITHUB_PATH"
+      - name: Expose installed SDKs through a private runner bin directory
+        if: runner.os == 'Linux' && matrix.suite != 'arm64'
+        shell: bash
+        run: |
+          case "${{ matrix.suite }}" in
+            native) tools=(python3) ;;
+            managed) tools=(java javac kotlinc mvn dotnet) ;;
+            web) tools=(python3 uv node npm pnpm yarn bun tsc deno) ;;
+            extras) tools=(python3 poetry zig dart task just bundle phpunit) ;;
+          esac
+          # Some preinstalled SDKs are world writable or use a versioned bin
+          # directory. Keep the same binaries and the normal CTX trust checks.
+          bin="$RUNNER_TOOL_CACHE/ctx-sdk/bin"
+          install -d -m 0755 "$bin"
+          for name in "${tools[@]}"; do
+            file=$(realpath "$(command -v "$name")")
+            test -x "$file"
+            stat -c '%A %n' "$file" "$(dirname "$file")"
+            sudo chmod go-w "$file" "$(dirname "$file")"
+            ln -s "$file" "$bin/$name"
+          done
+          if [[ -n "${pythonLocation:-}" ]]; then
+            sudo chmod go-w "$pythonLocation/lib"
+          fi
+          echo "$bin" >> "$GITHUB_PATH"
       - name: Check the runner's Xcode toolchain
         if: matrix.suite == 'apple'
         run: swift --version
