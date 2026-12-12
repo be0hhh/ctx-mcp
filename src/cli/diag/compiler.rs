@@ -118,9 +118,16 @@ pub(super) struct Parser {
     gradle: Option<(String, usize)>,
     pending_gradle: Option<(String, usize, String)>,
     shellcheck: Option<(String, usize)>,
+    script_error: Option<(String, u8)>,
 }
 
 impl Parser {
+    fn flush_script(&mut self, st: &mut DiagState<'_>) {
+        if let Some((msg, _)) = self.script_error.take() {
+            st.push_error("JS/TS", 0, None, msg);
+        }
+    }
+
     fn flush_rust(&mut self, st: &mut DiagState<'_>) {
         if let Some(msg) = self.pending_rust.take() {
             if !msg.starts_with("could not compile ") && !msg.starts_with("aborting due to ") {
@@ -132,6 +139,7 @@ impl Parser {
     pub(super) fn line(&mut self, st: &mut DiagState<'_>, raw_line: &str) {
         let clean = strip_ansi_and_cr(raw_line);
         let (line, trimmed) = (clean.as_ref(), clean.trim());
+        if formats::script_diagnostic(self, st, trimmed) { return; }
         if formats::gradle_continuation(self, st, trimmed) { return; }
         if trimmed.is_empty() { self.in_ctest = false; return; }
         if matches!(trimmed.as_bytes().first(), Some(b'{' | b'"')) || trimmed.starts_with("[{") { return; }
@@ -203,6 +211,7 @@ impl Parser {
     }
 
     pub(super) fn finish(mut self, st: &mut DiagState<'_>) {
+        self.flush_script(st);
         formats::gradle_continuation(&mut self, st, "");
         self.flush_rust(st);
         if let Some((p, ln, col, thr)) = self.pending_panic { st.push_error(&p, ln, col, format!("test {thr} panicked")); }

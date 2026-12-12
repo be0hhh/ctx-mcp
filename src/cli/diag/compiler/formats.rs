@@ -19,6 +19,40 @@ pub(super) fn source_path(raw: &str) -> Option<Cow<'_, str>> {
     String::from_utf8(decoded).ok().map(Cow::Owned)
 }
 
+/// Bun and Deno can end a multi-line error with just the runner's exit
+/// status. Keep the first source location, skipping displayed source and carets.
+pub(super) fn script_diagnostic(parser: &mut Parser, st: &mut DiagState<'_>, text: &str) -> bool {
+    if text == "error: Type checking failed." ||
+        text.starts_with("error: script ") && text.contains(" exited with code ") {
+        parser.flush_script(st);
+        st.push_summary(text);
+        return true;
+    }
+    let ts = text.strip_prefix("TS").is_some_and(|rest|
+        rest.as_bytes().get(..4).is_some_and(|n| n.iter().all(u8::is_ascii_digit))
+            && rest[4..].starts_with([':', ' ']));
+    let js = text.starts_with("Error: ") || text.starts_with("TypeError: ")
+        || text.starts_with("ReferenceError: ") || text.starts_with("AssertionError [ERR_ASSERTION]: ");
+    if parser.script_error.is_none() && !ts && !js { return false }
+    if let Some((msg, left)) = parser.script_error.take() {
+        if let Some(frame) = text.strip_prefix("at ") {
+            let loc = frame.strip_suffix(')').and_then(|s| s.rsplit_once('(')).map_or(frame, |(_, p)| p);
+            if let Some((p, ln, col)) = parse_path_line_col(loc).filter(|(p, _, _)| !p.starts_with("node:")) {
+                st.push_error(&p, ln, col, msg);
+                return true;
+            }
+        }
+        if left > 1 && !ts && !js && !text.is_empty() {
+            parser.script_error = Some((msg, left - 1));
+        } else { st.push_error("JS/TS", 0, None, msg); }
+    }
+    if (ts || js) && parser.py_frames.is_empty() {
+        parser.script_error = Some((clip_str(text, 4096).to_owned(), 4));
+        return true;
+    }
+    false
+}
+
 /// Only adjacent Gradle cause lines belong to the task. Keep its headline
 /// and the deepest cause together even when the chain exceeds the byte budget.
 pub(super) fn gradle_continuation(parser: &mut Parser, st: &mut DiagState<'_>, text: &str) -> bool {
@@ -204,6 +238,18 @@ fn dart_message(text: &str) -> Option<(Location, String)> {
 mod tests {
     use super::super::try_compress_compiler_and_tests;
     use std::path::Path;
+
+    #[test]
+    fn runner_status_cannot_replace_node_or_deno_errors() {
+        for (log, wanted) in [
+            ("Error: build failed\n    at Object.<anonymous> (build.js:1:7)\nerror: script \"build\" exited with code 1", "build.js:1:7: Error: build failed"),
+            ("AssertionError [ERR_ASSERTION]: bad value\nerror: script \"test\" exited with code 1", "bad value"),
+            ("TS2304 [ERROR]: Cannot find name 'absent'.\nsource_canary\n~~~~\n    at file:///pkg/app.ts:2:10\nerror: Type checking failed.", "app.ts:2:10: TS2304"),
+        ] {
+            let out = try_compress_compiler_and_tests(log, Path::new("."), 1, 0, false, 512).unwrap();
+            assert!(out.contains(wanted) && !out.contains("source_canary"), "{out}");
+        }
+    }
 
     #[test]
     fn tool_diagnostics_yield_normalized_locations_and_reasons() {
