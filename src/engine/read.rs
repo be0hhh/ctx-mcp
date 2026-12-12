@@ -174,14 +174,12 @@ pub fn op_read_for_host(
             && meta.len() > 16 * 1024
             && canon.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("log"))
         {
-            let mut buf = Vec::new();
-            let read_ok = {
+            if let Ok(text) = fs::File::open(&canon).and_then(|file| {
+                // A build may still be appending. Read exactly the observed extent at most.
                 use std::io::Read;
-                fs::File::open(&canon).and_then(|f| f.take(crate::cli::diag::MAX_LOG_BYTES).read_to_end(&mut buf)).is_ok()
-            };
-            if read_ok {
+                crate::cli::diag::compress_reader(file.take(meta.len()), &ws_root, 15, 2, hashes, 6144)
+            }) {
                 let rel = display_workspace_path(&canon, Some(&ws_root));
-                let text = crate::cli::diag::compress_diagnostics_capped(&String::from_utf8_lossy(&buf), &ws_root, 15, 2, hashes, 6144);
                 any_ok = true;
                 status!(format!(
                     "=== {rel} [BUILD LOG {}B compacted to diagnostics; pass {rel}:1-400 for raw lines or --force] ===\n{text}\n\n",

@@ -20,10 +20,7 @@ pub const MAX_WARM_TOTAL_BYTES: usize = 32 << 20;
 
 const GIT_TIMEOUT: Duration = Duration::from_millis(400);
 const GIT_STDOUT_CAP: usize = 64 << 10;
-const ROOT_FILES: &[&str] = &[
-    "AGENTS.md", "CLAUDE.md", "README.md", "Cargo.toml", "CMakeLists.txt",
-    "package.json", "go.mod", "pyproject.toml", "Makefile", "Dockerfile", ".gitignore",
-];
+const MAX_ROOT_ENTRIES: usize = 4096;
 
 pub struct PrewarmTracker {
     state: Mutex<FastHashMap<PathBuf, Instant>>,
@@ -118,9 +115,28 @@ fn parse_porcelain_rel(line: &str) -> Option<&str> {
 }
 
 fn push_candidate(ws_root: &Path, rel: &str, seen: &mut FastHashMap<PathBuf, ()>, out: &mut Vec<PathBuf>) {
-    if out.len() >= (MAX_WARM_FILES << 1) || rel.is_empty() { return; }
+    if out.len() >= (MAX_WARM_FILES << 1) || rel.is_empty() || rel.ends_with('/')
+        || super::paths::has_excluded_parent(Path::new(rel))
+    {
+        return;
+    }
     let cand = ws_root.join(rel);
     if seen.insert(cand.clone(), ()).is_none() { out.push(cand); }
+}
+
+fn push_root_candidates(ws_root: &Path, seen: &mut FastHashMap<PathBuf, ()>, out: &mut Vec<PathBuf>) {
+    // One bounded directory listing also finds manifests with project-specific names.
+    let Ok(entries) = std::fs::read_dir(ws_root) else { return; };
+    for entry in entries.take(MAX_ROOT_ENTRIES).flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue; };
+        if (matches!(name, "AGENTS.md" | "CLAUDE.md" | "README.md" | ".gitignore" | "build.rs")
+            || crate::project::is_manifest(name))
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            push_candidate(ws_root, name, seen, out);
+        }
+    }
 }
 
 pub fn spawn_background_prewarm(svc: Arc<BrokerService>, ws_root: PathBuf, tracker: Arc<PrewarmTracker>) {
@@ -147,11 +163,7 @@ pub fn spawn_background_prewarm(svc: Arc<BrokerService>, ws_root: PathBuf, track
                 }
             }
         }
-        for &name in ROOT_FILES {
-            if ws_root.join(name).is_file() {
-                push_candidate(&ws_root, name, &mut seen, &mut candidates);
-            }
-        }
+        push_root_candidates(&ws_root, &mut seen, &mut candidates);
         let (mut loaded_files, mut loaded_bytes) = (0usize, 0usize);
         for cand in candidates {
             if svc.shutting_down.load(Ordering::Relaxed)
@@ -179,6 +191,32 @@ pub fn spawn_background_prewarm(svc: Arc<BrokerService>, ws_root: PathBuf, track
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prewarm_selects_project_manifests_and_filters_generated_candidates() {
+        let ws = std::env::temp_dir().join(format!(
+            "ctx-warm-root-{}-{}", std::process::id(), crate::store::now_ms_u64()
+        ));
+        std::fs::create_dir_all(ws.join("fake.csproj")).unwrap();
+        let names = [
+            "README.md", "Cargo.toml", "build.rs", "build.gradle.kts", "pom.xml",
+            "Portal.csproj", "go.work", "build.zig", "package.json",
+        ];
+        for name in names.into_iter().chain(["unrelated.txt"]) {
+            std::fs::write(ws.join(name), "").unwrap();
+        }
+        let mut seen = FastHashMap::default();
+        let mut candidates = Vec::new();
+        for rel in ["app/build/log.txt", "target/debug/deps/foo.rs", "build.rs", "buildSrc/src/Lib.kt"] {
+            push_candidate(&ws, rel, &mut seen, &mut candidates);
+        }
+        push_root_candidates(&ws, &mut seen, &mut candidates);
+        assert_eq!(candidates.len(), names.len() + 1, "{candidates:?}");
+        for name in names.into_iter().chain(["buildSrc/src/Lib.kt"]) {
+            assert!(candidates.contains(&ws.join(name)), "missing {name}");
+        }
+        std::fs::remove_dir_all(ws).unwrap();
+    }
 
     #[test]
     fn tracker_enforces_cooldown_in_flight_and_workspace_cap() {

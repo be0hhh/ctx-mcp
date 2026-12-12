@@ -62,7 +62,7 @@ Upstream `v2.5.0` and `v2.5.1` show release notices. Run `ctx update` once to mo
 
 - With the daemon running, CTX checks GitHub Releases every **30 minutes** by default (`AGENT_CTX_UPDATE_TTL_SECS=1800`). A background check can also discover a release. The daemon considers a known eligible patch on its next housekeeping tick.
 - Upstream installations default to `auto=patch`. The daemon downloads stable patch releases in the installed major/minor series, verifies `SHA256SUMS`, runs the candidate with `--version` and `mcp --protocol-check`, replaces the binary atomically and exits. The previous binary is saved as `ctx.bak`. Restart the MCP connection in an open agent session if it still reports the previous version or cannot reconnect.
-- **Custom flavors** (such as `ctx-cxet`) are never overwritten by upstream binaries (`auto=off` enforced; use `ctx update --rebuild` manually).
+- **Custom flavors** (such as `ctx-custom`) are never overwritten by upstream binaries (`auto=off` enforced; use `ctx update --rebuild` manually).
 - **Notices & opt-out:** MCP session update notices are strictly user-only advisories (agents are explicitly instructed not to run upgrades without user approval). Disable auto-install with `ctx update --auto off` (or `AGENT_CTX_AUTO_UPDATE=off`), or disable all release checks and notices completely with `AGENT_CTX_NO_UPDATE_CHECK=1`.
 
 ## Manual Client Configuration

@@ -91,7 +91,19 @@ fn split_owner_member(query: &str) -> Option<(&str, &str)> {
     (!owner.is_empty() && !member.is_empty()).then_some((owner, member))
 }
 
-fn enclosing_owner<'a>(symbols: &'a [SymbolSpan], sym: &SymbolSpan) -> Option<&'a str> {
+// Structured paths already include their table and array indices. Treating a
+// leaf as a method loses the index and rescans the entire outline per sibling.
+pub(crate) fn is_config_path(kind: SymbolKind) -> bool {
+    matches!(kind, SymbolKind::Table | SymbolKind::Key)
+}
+
+pub(crate) fn exact_config_path(sym: &SymbolSpan, query: &str) -> bool {
+    is_config_path(sym.kind) && sym.name.as_ref() == query
+}
+
+pub(crate) fn enclosing_owner<'a>(symbols: &'a [SymbolSpan], sym: &SymbolSpan) -> Option<&'a SymbolSpan> {
+    #[cfg(any(test, debug_assertions))]
+    assert!(!is_config_path(sym.kind));
     symbols
         .iter()
         .filter(|c| {
@@ -106,7 +118,6 @@ fn enclosing_owner<'a>(symbols: &'a [SymbolSpan], sym: &SymbolSpan) -> Option<&'
                 && c.end_line >= sym.end_line
         })
         .min_by_key(|c| c.end_line.saturating_sub(c.start_line))
-        .map(|c| c.name.as_ref())
 }
 
 fn symbol_matches_in_file(
@@ -121,12 +132,12 @@ fn symbol_matches_in_file(
         }
     }
     let direct = symbol_matches_selector(sym, query);
-    if direct || is_markdown_heading(sym.kind) {
+    if direct || is_markdown_heading(sym.kind) || is_config_path(sym.kind) {
         return direct;
     }
     if let Some((owner, member)) = split_owner_member(query) {
         if symbol_matches_query(&sym.name, member)
-            && enclosing_owner(symbols, sym).is_some_and(|enc| symbol_matches_query(enc, owner))
+            && enclosing_owner(symbols, sym).is_some_and(|enc| symbol_matches_query(&enc.name, owner))
         {
             return true;
         }
@@ -385,11 +396,22 @@ pub fn op_symbols_with_options(
                     out.push_str(&format!("=== {}#{query} {reason} ===\n", entry.rel_path));
                     continue;
                 }
-                let raw_matches: Vec<&SymbolSpan> = entry
-                    .symbols
-                    .iter()
-                    .filter(|s| symbol_matches_in_file(&entry.symbols, s, query, kind_filter))
-                    .collect();
+                // A fully named config path takes precedence over suffix and
+                // case-insensitive shortcuts. Keep repeated exact tables.
+                let mut raw_matches = Vec::new();
+                let mut exact_config = false;
+                for sym in entry.symbols.iter() {
+                    if !symbol_matches_in_file(&entry.symbols, sym, query, kind_filter) { continue; }
+                    if exact_config_path(sym, query) {
+                        if !exact_config {
+                            raw_matches.clear();
+                            exact_config = true;
+                        }
+                    } else if exact_config {
+                        continue;
+                    }
+                    raw_matches.push(sym);
+                }
 
                 if raw_matches.is_empty() {
                     out.push_str(&format!(
@@ -584,6 +606,74 @@ pub fn op_symbols_with_options(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn exact_configuration_paths_take_priority_over_shortcuts() {
+        let ws = std::env::temp_dir().join(format!(
+            "ctx-config-path-{}-{}", std::process::id(), crate::store::now_ms_u64()
+        ));
+        fs::create_dir(&ws).unwrap();
+        fs::write(ws.join("Cargo.toml"), concat!(
+            "[workspace.dependencies]\nserde = '1'\n",
+            "[Dependencies]\nserde = '3'\n",
+            "[dependencies]\nserde = '2'\n",
+            "[workspace.alias]\nshort = 'fallback'\n",
+        )).unwrap();
+        let svc = BrokerService::new_ephemeral_inproc(ws.join("snapshot"));
+        svc.allowlist.register_hint(&ws, true).unwrap();
+        for (query, expected) in [
+            ("dependencies", "serde = '2'"),
+            ("dependencies.serde", "serde = '2'"),
+            ("alias.short", "short = 'fallback'"),
+        ] {
+            let targets = [format!("Cargo.toml#{query}")];
+            for body in [
+                op_symbols(&svc, &targets, 4096, false, None, Some(&ws), false).unwrap(),
+                crate::edit::op_impact_with_git(&svc, &targets, 1, false, 4096, Some(&ws), false).unwrap(),
+            ] {
+                assert!(body.contains(expected), "{query}: {body}");
+                assert!(!body.contains("serde = '1'") && !body.contains("serde = '3'"), "{query}: {body}");
+            }
+        }
+        fs::remove_dir_all(&ws).unwrap();
+    }
+
+    #[test]
+    fn dense_lockfile_selects_one_indexed_key_without_owner_scans() {
+        use crate::edit::op_impact_with_git;
+        use std::fmt::Write;
+
+        let ws = std::env::temp_dir().join(format!(
+            "ctx-lockfile-{}-{}", std::process::id(), crate::store::now_ms_u64()
+        ));
+        fs::create_dir(&ws).unwrap();
+        let mut lock = String::new();
+        for i in 0..20_000 {
+            writeln!(lock, "[[package]]\nname = 'p{i}'").unwrap();
+        }
+        fs::write(ws.join("Cargo.lock"), lock).unwrap();
+        let svc = BrokerService::new_ephemeral_inproc(ws.join("snapshot"));
+        svc.allowlist.register_hint(&ws, true).unwrap();
+        let symbols = |selector: &str| {
+            op_symbols(&svc, &[selector.into()], 4096, false, None, Some(&ws), false).unwrap()
+        };
+        let impact = |selector: &str| {
+            op_impact_with_git(&svc, &[selector.into()], 1, false, 4096, Some(&ws), false)
+        };
+
+        // Both paths must skip enclosing_owner for all 80,000 data spans.
+        let selected = "Cargo.lock#package[19999].name";
+        for body in [symbols(selected), impact(selected).unwrap()] {
+            assert!(body.contains(selected) && body.contains("name = 'p19999'"), "{body}");
+            assert_eq!(body.matches("name = 'p").count(), 1, "{body}");
+            assert!(!body.contains("[[package]]"), "{body}");
+        }
+        // An absent index must not fall back to the first package.name.
+        let missing = "Cargo.lock#package[20000].name";
+        assert!(symbols(missing).contains("[NOT FOUND]"));
+        assert!(impact(missing).unwrap_err().contains("[NOT FOUND]"));
+        fs::remove_dir_all(&ws).unwrap();
+    }
 
     #[test]
     fn query_suffix_checks_utf8_boundaries_and_keeps_qualified_and_array_names() {

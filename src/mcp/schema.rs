@@ -72,7 +72,7 @@ pub(super) fn tool_schemas(write_enabled: bool) -> Json {
             ("name", Json::Str("ctx_inspect".into())),
             (
                 "description",
-                Json::Str("Triage dirs/files (<=80): lines, flags, includes, symbols.".into()),
+                Json::Str("Triage dirs/files (<=80): lines, flags, includes, symbols. view=build previews one project locally, without running tools. Select system/module/action, deps=offline|normal.".into()),
             ),
             (
                 "inputSchema",
@@ -82,6 +82,14 @@ pub(super) fn tool_schemas(write_enabled: bool) -> Json {
                         "properties",
                         Json::obj(vec![
                             ("paths", str_array.clone()),
+                            ("view", string()),
+                            ("system", string()),
+                            ("module", string()),
+                            ("target", string()),
+                            ("profile", string()),
+                            ("action", string()),
+                            ("wrapper", bool_t()),
+                            ("deps", string()),
                             ("max_files", int_t()),
                             ("max_bytes", int_t()),
                             ("warn_lines", int_t()),

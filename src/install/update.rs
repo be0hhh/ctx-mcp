@@ -22,7 +22,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-pub const CURRENT_VERSION: &str = "2.6.0";
+pub const CURRENT_VERSION: &str = "2.7.0";
 const RELEASES_LATEST_URL: &str = "https://api.github.com/repos/be0hhh/ctx-mcp/releases/latest";
 const DEFAULT_RELEASE_URL: &str = "https://github.com/be0hhh/ctx-mcp/releases/latest";
 const DEFAULT_UPDATE_TTL_SECS: u64 = 1_800; // 30 min (conditional HTTP ETag 304 = 0 GitHub rate-limit cost)
@@ -1102,7 +1102,7 @@ mod tests {
         let cfg = dir.join(".ctx.update.json");
 
         assert_eq!(resolve_auto_policy_from("upstream", false, None, Some(&cfg)), (AutoUpdatePolicy::Patch, "default"));
-        assert_eq!(resolve_auto_policy_from("ctx-cxet", false, Some("all"), Some(&cfg)), (AutoUpdatePolicy::Off, "custom-flavor"));
+        assert_eq!(resolve_auto_policy_from("ctx-custom", false, Some("all"), Some(&cfg)), (AutoUpdatePolicy::Off, "custom-flavor"));
         assert_eq!(resolve_auto_policy_from("upstream", true, Some("all"), Some(&cfg)), (AutoUpdatePolicy::Off, "env-disabled"));
 
         write_persisted_auto_policy(&cfg, AutoUpdatePolicy::Off).expect("write policy");

@@ -34,20 +34,31 @@ impl CleanLang {
 fn classify_ext(ext: &str) -> CleanLang {
     if ext.eq_ignore_ascii_case("rs") {
         CleanLang::Rust
-    } else if ext.eq_ignore_ascii_case("py") || ext.eq_ignore_ascii_case("pyi") {
+    } else if ["py", "pyi", "pyw", "rb", "rake", "gemspec", "r", "jl", "pl", "pm",
+        "graphql", "graphqls", "gql", "tf", "tfvars", "hcl", "bzl", "bazel"]
+        .iter().any(|s| ext.eq_ignore_ascii_case(s))
+    {
         CleanLang::Python
-    } else if ext.eq_ignore_ascii_case("js")
-        || ext.eq_ignore_ascii_case("jsx")
-        || ext.eq_ignore_ascii_case("mjs")
-        || ext.eq_ignore_ascii_case("cjs")
-        || ext.eq_ignore_ascii_case("ts")
-        || ext.eq_ignore_ascii_case("tsx")
-        || ext.eq_ignore_ascii_case("go")
+    } else if ["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "go", "groovy",
+        "gvy", "gradle", "dart", "php", "phtml", "sol"]
+        .iter().any(|s| ext.eq_ignore_ascii_case(s))
     {
         CleanLang::Backtick
     } else {
         CleanLang::CLike
     }
+}
+
+fn assembly_ext(ext: &str) -> bool {
+    ["s", "asm", "nasm"].iter().any(|s| ext.eq_ignore_ascii_case(s))
+}
+
+/// The body cache also owns the lazy code-only buffer. Go raw strings do
+/// not use the escape rules of JS template strings.
+pub(super) fn language_tag(ext: &str) -> u8 {
+    if assembly_ext(ext) { return if super::asm::gas_source(ext) { 6 } else { 5 }; }
+    if ext.eq_ignore_ascii_case("go") { return 4; }
+    classify_ext(ext) as u8
 }
 
 /// Default C/C++/brace cleaner (safe on C++26 digit separators and Rust lifetimes).
@@ -59,6 +70,18 @@ pub fn build_cleaned_code_buffer(text: &str) -> String {
 /// blanking comments and string literal interiors with ASCII spaces so `line_offsets` indexes
 /// both buffers identically.
 pub fn build_cleaned_code_buffer_for_ext(text: &str, ext: &str) -> String {
+    if assembly_ext(ext) {
+        let mut out = String::with_capacity(text.len());
+        let mut in_comment = false;
+        for line in text.split_inclusive('\n') {
+            let code = line.trim_end_matches(['\r', '\n']);
+            let source = super::asm::code_line(code, &mut in_comment, ext);
+            out.push_str(&source);
+            out.extend(std::iter::repeat_n(' ', code.len() - source.len()));
+            out.push_str(&line[code.len()..]);
+        }
+        return out;
+    }
     let lang = classify_ext(ext);
     let lang_code = lang.simd_code();
     let bytes = text.as_bytes();
@@ -393,6 +416,16 @@ mod tests {
         assert!(!lines[3].contains("сырой"));
         assert!(lines[3].ends_with(';'));
         assert_eq!(lines[4], "struct Финал { int x; };");
+    }
+
+    #[test]
+    fn assembly_mask_preserves_offsets_and_immediate_operands() {
+        let code = "add x0, x0, #1  // 日本語\r\n.ascii \"данные\"\n/* note\n*/ret";
+        let masked = build_cleaned_code_buffer_for_ext(code, "S");
+        assert_eq!(masked.len(), code.len());
+        assert_eq!(masked.find("ret"), code.find("ret"));
+        assert!(masked.contains("#1") && masked.contains("\r\n"));
+        assert!(!masked.contains("日本語") && !masked.contains("данные") && !masked.contains("note"));
     }
 
     #[test]

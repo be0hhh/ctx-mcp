@@ -6,104 +6,160 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create/update (e.g. v2.5.7)"
+        description: Existing release tag at the selected commit (e.g. v2.7.0)
+        type: string
         required: true
-        default: "v2.5.7"
+
+permissions:
+  contents: read
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
-permissions:
-  contents: write
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Match the selected commit and tag to the package version
+        shell: bash
+        run: |
+          test "$GITHUB_REPOSITORY" = be0hhh/ctx-mcp
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == "refs/tags/$RELEASE_TAG" ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          test "$RELEASE_TAG" = "v$version"
+      - &verify_source
+        name: Require successful main push CI and resolve the tag to the same commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY/actions"
+          run_id=$(gh api --method GET "$api/workflows/ci.yml/runs" \
+            -f branch=main -f event=push -f head_sha="$GITHUB_SHA" -F per_page=1 \
+            --jq '.workflow_runs[0].id // empty')
+          test -n "$run_id"
+          # The run endpoint returns the latest attempt, including a pending or failed rerun.
+          gh api "$api/runs/$run_id" | jq -e --arg sha "$GITHUB_SHA" '
+            .head_branch == "main" and .event == "push" and .head_sha == $sha and
+            .status == "completed" and .conclusion == "success"'
+          # Prefer the peeled commit for an annotated tag.
+          ref="refs/tags/$RELEASE_TAG"
+          tag_sha=$(git ls-remote --tags --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" \
+            "$ref" "$ref^{}" | awk -v ref="$ref" '
+              $2 == ref { tag=$1 }
+              $2 == ref "^{}" { commit=$1 }
+              END { if (tag) print commit ? commit : tag }')
+          test "$tag_sha" = "$GITHUB_SHA"
+
   build:
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: linux-x86_64
+          - asset: ctx-linux-x86_64
             os: ubuntu-latest
-            targets: x86_64-unknown-linux-musl
-          - name: linux-aarch64
+            target: x86_64-unknown-linux-musl
+          - asset: ctx-linux-aarch64
             os: ubuntu-24.04-arm
-            targets: aarch64-unknown-linux-musl
-          - name: macos-universal-pair
+            target: aarch64-unknown-linux-musl
+          - asset: ctx-macos-arm64
             os: macos-latest
-            targets: aarch64-apple-darwin, x86_64-apple-darwin
-          - name: windows-x86_64
+            target: aarch64-apple-darwin
+          - asset: ctx-macos-x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+          - asset: ctx-windows-x86_64.exe
             os: windows-latest
-            targets: x86_64-pc-windows-msvc
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.targets }}
-      - name: Build static/native release binaries & verify protocol
+          targets: ${{ matrix.target }}
+      - name: Build the release binary offline and verify its version and protocol
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ASSET: ${{ matrix.asset }}
         run: |
-          mkdir -p dist
-          case "${{ matrix.name }}" in
-            linux-x86_64)
-              cargo build --release --bin ctx --target x86_64-unknown-linux-musl
-              cp target/x86_64-unknown-linux-musl/release/ctx dist/ctx-linux-x86_64
-              chmod 0755 dist/ctx-linux-x86_64
-              if strings dist/ctx-linux-x86_64 | grep '^GLIBC_' >/dev/null; then
-                echo "error: unexpected dynamic GLIBC symbol in static musl binary" >&2
-                exit 1
-              fi
-              ./dist/ctx-linux-x86_64 mcp --protocol-check
-              ;;
-            linux-aarch64)
-              cargo build --release --bin ctx --target aarch64-unknown-linux-musl
-              cp target/aarch64-unknown-linux-musl/release/ctx dist/ctx-linux-aarch64
-              chmod 0755 dist/ctx-linux-aarch64
-              if strings dist/ctx-linux-aarch64 | grep '^GLIBC_' >/dev/null; then
-                echo "error: unexpected dynamic GLIBC symbol in static musl binary" >&2
-                exit 1
-              fi
-              ./dist/ctx-linux-aarch64 mcp --protocol-check
-              ;;
-            macos-universal-pair)
-              cargo build --release --bin ctx --target aarch64-apple-darwin
-              cargo build --release --bin ctx --target x86_64-apple-darwin
-              cp target/aarch64-apple-darwin/release/ctx dist/ctx-macos-arm64
-              cp target/x86_64-apple-darwin/release/ctx dist/ctx-macos-x86_64
-              chmod 0755 dist/ctx-macos-arm64 dist/ctx-macos-x86_64
-              ./dist/ctx-macos-arm64 mcp --protocol-check
-              ;;
-            windows-x86_64)
-              cargo build --release --bin ctx --target x86_64-pc-windows-msvc
-              cp target/x86_64-pc-windows-msvc/release/ctx.exe dist/ctx-windows-x86_64.exe
-              ./dist/ctx-windows-x86_64.exe mcp --protocol-check
-              ;;
-          esac
+          cargo generate-lockfile --offline
+          cargo build --release --bin ctx --target "$TARGET" --offline --locked
+          binary=ctx
+          if [[ "$RUNNER_OS" == Windows ]]; then binary=ctx.exe; fi
+          mkdir dist
+          cp "target/$TARGET/release/$binary" "dist/$ASSET"
+          if [[ "$RUNNER_OS" == Linux ]] && strings "dist/$ASSET" | grep '^GLIBC_'; then
+            echo 'Unexpected dynamic GLIBC symbol in static musl binary' >&2
+            exit 1
+          fi
+          test "$("dist/$ASSET" --version)" = "ctx ${RELEASE_TAG#v} (upstream)"
+          "dist/$ASSET" mcp --protocol-check
       - uses: actions/upload-artifact@v4
         with:
-          name: bin-${{ matrix.name }}
-          path: dist/ctx-*
+          name: bin-${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
 
   publish:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: bin-*
           path: artifacts
           merge-multiple: true
-      - name: Compute SHA256SUMS and publish GitHub Release
+      - name: Require exactly five binaries and refuse an existing release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
         run: |
           cd artifacts
-          chmod 0755 ctx-linux-* ctx-macos-* || true
-          sha256sum ctx-* > SHA256SUMS
-          cat SHA256SUMS
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" ctx-* SHA256SUMS --clobber --repo "$REPO"
-          else
-            gh release create "$TAG" ctx-* SHA256SUMS --repo "$REPO" --title "$TAG" --generate-notes
+          assets=(ctx-linux-aarch64 ctx-linux-x86_64 ctx-macos-arm64 ctx-macos-x86_64 ctx-windows-x86_64.exe)
+          diff -u <(printf '%s\n' "${assets[@]}") <(find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort)
+          for asset in "${assets[@]}"; do
+            [[ -f "$asset" && -s "$asset" && ! -L "$asset" ]]
+          done
+          sha256sum "${assets[@]}" > SHA256SUMS
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$RELEASE_TAG" <<< "$releases"; then
+            echo "Release $RELEASE_TAG already exists" >&2
+            exit 1
           fi
+      - *verify_source
+      - name: Publish once and verify the downloaded assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd artifacts
+          gh release create "$RELEASE_TAG" ctx-* SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "$RELEASE_TAG" --generate-notes
+          published="$RUNNER_TEMP/published"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir "$published"
+          diff -u <(ls -1A) <(ls -1A "$published")
+          cmp SHA256SUMS "$published/SHA256SUMS"
+          cd "$published"
+          sha256sum --check --strict SHA256SUMS

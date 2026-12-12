@@ -1,7 +1,7 @@
-//! Metadata-only `0600` reboot snapshot (`ACTXSNP2`, format_tag=5, zero raw source).
+//! Metadata-only `0600` reboot snapshot (`ACTXSNP2`, format_tag=6, zero raw source).
 
 use super::{
-    now_ms, shard_idx_for, CachedFile, RamStore, MAX_SINGLE_FILE_CACHE_BYTES,
+    now_ms, shard_idx_for, symbol_bytes, CachedFile, RamStore, MAX_SINGLE_FILE_CACHE_BYTES,
     SNAPSHOT_DISK_CAP_BYTES,
 };
 use crate::base::security::{ensure_private_dir, write_private_0600};
@@ -14,7 +14,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"ACTXSNP2";
-pub const SNAPSHOT_FORMAT_TAG: u32 = 5;
+pub const SNAPSHOT_FORMAT_TAG: u32 = 6; // Invalidate pre-polyglot outlines.
+const HEADER_BYTES: usize = 24;
+
+fn encoded_entry_bytes(entry: &CachedFile) -> usize {
+    // Two length-prefixed paths, four u64 fields, three u32 fields.
+    let fixed = 2 * 4 + 4 * 8 + 3 * 4 + entry.norm_path.len() + entry.rel_path.len();
+    // Kind, length-prefixed name and two line numbers. Signatures stay in RAM.
+    entry.symbols.iter().fold(fixed, |size, sym| {
+        size.saturating_add(1 + 4 + sym.name.len() + 2 * 4)
+    })
+}
 
 impl RamStore {
     pub fn save_snapshot_if_dirty(&self, force: bool) -> Result<(), String> {
@@ -30,6 +40,10 @@ impl RamStore {
     }
 
     pub fn save_snapshot(&self) -> Result<(), String> {
+        self.save_snapshot_bounded(SNAPSHOT_DISK_CAP_BYTES)
+    }
+
+    fn save_snapshot_bounded(&self, limit: usize) -> Result<(), String> {
         if let Some(parent) = self.snapshot_path.parent() {
             ensure_private_dir(parent)?;
         }
@@ -47,10 +61,10 @@ impl RamStore {
         });
 
         let mut payload = Vec::with_capacity(64 * 1024);
+        payload.resize(HEADER_BYTES, 0);
         let mut count: u32 = 0;
         for entry in entries {
-            let approx = 64 + entry.norm_path.len() + entry.rel_path.len() + entry.symbols.len() * 36;
-            if payload.len() + approx > SNAPSHOT_DISK_CAP_BYTES {
+            if encoded_entry_bytes(&entry) > limit.saturating_sub(payload.len()) {
                 break;
             }
             write_str(&mut payload, &entry.norm_path);
@@ -71,15 +85,12 @@ impl RamStore {
             count += 1;
         }
 
-        let checksum = fast_hash64(&payload);
-        let mut full = Vec::with_capacity(24 + payload.len());
-        full.extend_from_slice(SNAPSHOT_MAGIC);
-        full.extend_from_slice(&SNAPSHOT_FORMAT_TAG.to_le_bytes());
-        full.extend_from_slice(&count.to_le_bytes());
-        full.extend_from_slice(&checksum.to_le_bytes());
-        full.extend_from_slice(&payload);
-
-        write_private_0600(&self.snapshot_path, &full)?;
+        let checksum = fast_hash64(&payload[HEADER_BYTES..]);
+        payload[..8].copy_from_slice(SNAPSHOT_MAGIC);
+        payload[8..12].copy_from_slice(&SNAPSHOT_FORMAT_TAG.to_le_bytes());
+        payload[12..16].copy_from_slice(&count.to_le_bytes());
+        payload[16..HEADER_BYTES].copy_from_slice(&checksum.to_le_bytes());
+        write_private_0600(&self.snapshot_path, &payload)?;
         self.dirty_since_save.store(false, Ordering::Relaxed);
         self.last_save_ms.store(now_ms(), Ordering::Relaxed);
         Ok(())
@@ -89,13 +100,14 @@ impl RamStore {
         if !self.snapshot_path.is_file() {
             return Ok(0);
         }
-        let mut f = File::open(&self.snapshot_path).map_err(|e| e.to_string())?;
+        let f = File::open(&self.snapshot_path).map_err(|e| e.to_string())?;
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        if len < 24 || len as usize > SNAPSHOT_DISK_CAP_BYTES + 1024 {
+        if !(HEADER_BYTES as u64..=SNAPSHOT_DISK_CAP_BYTES as u64).contains(&len) {
             return Err("snapshot size out of bounds".to_string());
         }
         let mut raw = Vec::with_capacity(len as usize);
-        f.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+        f.take(len).read_to_end(&mut raw).map_err(|e| e.to_string())?;
+        if raw.len() != len as usize { return Err("snapshot truncated during read".to_string()); }
 
         if &raw[0..8] != SNAPSHOT_MAGIC {
             return Err("snapshot magic mismatch (expected ACTXSNP2)".to_string());
@@ -108,7 +120,7 @@ impl RamStore {
         let expected_sum = u64::from_le_bytes([
             raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
         ]);
-        let body = &raw[24..];
+        let body = &raw[HEADER_BYTES..];
         if fast_hash64(body) != expected_sum {
             return Err("snapshot checksum mismatch".to_string());
         }
@@ -125,7 +137,7 @@ impl RamStore {
             let size_bytes = read_u32(body, &mut cur)?;
             let line_count = read_u32(body, &mut cur)?;
             let sym_count = read_u32(body, &mut cur)? as usize;
-            if sym_count > 100_000 {
+            if sym_count > crate::parser::MAX_OUTLINE_SYMBOLS {
                 return Err("corrupt symbol count".to_string());
             }
             let mut symbols = Vec::with_capacity(sym_count.min(1024));
@@ -144,11 +156,15 @@ impl RamStore {
                     end_line,
                 });
             }
+            let charge = symbol_bytes(&symbols);
+            if charge > self.max_ram_bytes.saturating_sub(self.used_ram_bytes()) {
+                break;
+            }
             let (path_id, key_arc) = self.intern_path(norm);
             let s_idx = shard_idx_for(norm);
             let tick = self.next_tick();
             if let Ok(mut guard) = self.shards[s_idx].write() {
-                guard.insert(
+                let old = guard.insert(
                     Arc::clone(&key_arc),
                     Arc::new(CachedFile {
                         norm_path: key_arc,
@@ -165,6 +181,8 @@ impl RamStore {
                         last_access: AtomicU64::new(tick),
                     }),
                 );
+                self.snapshot_symbol_bytes.fetch_add(charge, Ordering::Relaxed);
+                if let Some(old) = old { self.release_entry(&old); }
                 loaded += 1;
             }
         }
@@ -182,8 +200,11 @@ pub fn verify_snapshot_metadata_only(path: &Path) -> Result<(u32, u64), String> 
             return Err(format!("snapshot permissions {:o} are wider than 0600", mode));
         }
     }
+    if meta.len() > SNAPSHOT_DISK_CAP_BYTES as u64 {
+        return Err("snapshot size out of bounds".to_string());
+    }
     let raw = fs::read(path).map_err(|e| e.to_string())?;
-    if raw.len() < 24 {
+    if raw.len() < HEADER_BYTES {
         return Err("snapshot header truncated".to_string());
     }
     if &raw[0..8] != SNAPSHOT_MAGIC {
@@ -197,7 +218,7 @@ pub fn verify_snapshot_metadata_only(path: &Path) -> Result<(u32, u64), String> 
     let expected_sum = u64::from_le_bytes([
         raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
     ]);
-    if fast_hash64(&raw[24..]) != expected_sum {
+    if fast_hash64(&raw[HEADER_BYTES..]) != expected_sum {
         return Err("snapshot checksum mismatch".to_string());
     }
     Ok((count, meta.len()))
@@ -261,4 +282,63 @@ fn read_str_slice<'a>(buf: &'a [u8], cur: &mut usize) -> Result<&'a str, String>
         .map_err(|_| "invalid UTF-8 in snapshot".to_string())?;
     *cur += len;
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::MAX_OUTLINE_NAME_BYTES;
+    use std::fmt::Write;
+
+    #[test]
+    fn large_toml_prefix_is_bounded_in_ram_and_snapshot_round_trip() {
+        let dir = std::env::temp_dir().join(format!("ctx-prefix-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        let path = dir.join("snapshot.bin");
+        let first = dir.join("a.toml");
+        let second = dir.join("b.toml");
+        let mut text = format!("[{}]\n", "p".repeat(900));
+        for i in 0..80_000 {
+            writeln!(text, "k{i:05}=1").unwrap();
+        }
+        assert!(text.len() <= MAX_SINGLE_FILE_CACHE_BYTES);
+        fs::write(&first, &text).unwrap();
+        fs::write(&second, &text).unwrap();
+        let store = RamStore::new(path.clone());
+        let a = store.get_full_entry(&first, Some(&dir)).unwrap();
+        let b = store.get_full_entry(&second, Some(&dir)).unwrap();
+        assert!(Arc::ptr_eq(&a.symbols, &b.symbols));
+        let count = a.symbols.len();
+        let names: usize = a.symbols.iter().map(|s| s.name.len()).sum();
+        let signatures: usize = a.symbols.iter().map(|s| s.signature.len()).sum();
+        // Each additional key would need 900 bytes, a dot and six name bytes.
+        assert!(names <= MAX_OUTLINE_NAME_BYTES && names + 907 > MAX_OUTLINE_NAME_BYTES);
+        let outline = count * std::mem::size_of::<SymbolSpan>() + names;
+        let charged = text.len() + 80_001 * 4 + outline + signatures;
+        assert_eq!(store.used_ram_bytes(), charged);
+        // Two equal-sized entries would exceed this budget by exactly one byte.
+        let entry_size = 52 + b.norm_path.len() + b.rel_path.len() + 13 * count + names;
+        let budget = 24 + 2 * entry_size - 1;
+        store.save_snapshot_bounded(budget).unwrap();
+        let (files, bytes) = verify_snapshot_metadata_only(&path).unwrap();
+        assert_eq!(files, 1);
+        assert_eq!(bytes as usize, 24 + entry_size);
+        assert!(bytes <= SNAPSHOT_DISK_CAP_BYTES as u64);
+
+        let mut restored = RamStore::new(path);
+        assert_eq!(restored.cached_file_count(), 1);
+        assert_eq!(restored.used_ram_bytes(), outline);
+        let meta = restored.get_outline_entry(&second, Some(&dir)).unwrap();
+        assert!(!meta.has_body());
+        assert_eq!(meta.symbols.len(), count);
+        assert_eq!(meta.symbols.last().unwrap().name, b.symbols.last().unwrap().name);
+        let _full = restored.get_full_entry(&second, Some(&dir)).unwrap();
+        assert_eq!(restored.used_ram_bytes(), charged);
+        restored.max_ram_bytes = 1;
+        restored.evict_if_needed(1);
+        assert_eq!(restored.used_ram_bytes(), 0);
+        assert_eq!(restored.cached_file_count(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

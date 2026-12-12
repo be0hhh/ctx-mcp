@@ -669,7 +669,8 @@ fn resolve_pack_section(
                 return Err(message);
             }
             let sym = entry.symbols.iter()
-                .find(|s| symbols::symbol_matches_selector(s, query))
+                .find(|s| symbols::exact_config_path(s, query))
+                .or_else(|| entry.symbols.iter().find(|s| symbols::symbol_matches_selector(s, query)))
                 .ok_or("[NOT FOUND]")?;
             let end = (sym.end_line as usize).min(total);
             let first = (sym.start_line as usize).max(1);

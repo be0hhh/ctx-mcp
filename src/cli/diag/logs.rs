@@ -32,6 +32,12 @@ pub(super) fn clip_str(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes { s } else { &s[..floor_utf8(s, max_bytes)] }
 }
 
+fn clip_tail(s: &str, max_bytes: usize) -> &str {
+    let mut start = s.len().saturating_sub(max_bytes);
+    while !s.is_char_boundary(start) { start += 1; }
+    &s[start..]
+}
+
 /// Strips ANSI CSI (`\x1b[...final`) and bounded OSC (`\x1b]...(\x07|\x1b\\)`, <=256B),
 /// handles CRLF cleanly, and collapses `\r` progress overwrites to the last non-empty segment.
 pub fn strip_ansi_and_cr(raw_line: &str) -> Cow<'_, str> {
@@ -92,9 +98,10 @@ pub fn compress_generic_logs(raw: &str, max_bytes: usize) -> String {
         if trimmed.is_empty() { continue; }
         total_lines += 1;
         let disp = clip_str(trimmed, MAX_LINE_DISPLAY);
-        if let Some(pos) = tail.iter().position(|s| s == disp) { tail.remove(pos); }
+        let end = clip_tail(trimmed, MAX_LINE_DISPLAY);
+        if let Some(pos) = tail.iter().position(|s| s == end) { tail.remove(pos); }
         else if tail.len() == 5 { tail.pop_front(); }
-        tail.push_back(disp.to_string());
+        tail.push_back(end.to_string());
 
         normalize_log_template(trimmed.as_bytes(), &mut tpl_buf);
         let h = fast_hash64(&tpl_buf);
@@ -122,8 +129,17 @@ pub fn compress_generic_logs(raw: &str, max_bytes: usize) -> String {
     let mut tail_block = String::with_capacity(256);
     tail_block.push_str("--- tail (last "); push_usize(&mut tail_block, tail.len());
     tail_block.push_str(" distinct) ---\n");
-    for line in &tail { tail_block.push_str(line); tail_block.push('\n'); }
-    let body_limit = max_bytes.saturating_sub(tail_block.len().min(max_bytes >> 1));
+    let tail_limit = max_bytes >> 1;
+    let mut space = tail_limit.saturating_sub(tail_block.len());
+    let mut selected = Vec::new();
+    for line in tail.iter().rev() {
+        if space < 2 || (!selected.is_empty() && line.len() + 1 > space) { break; }
+        let sample = clip_tail(line, space - 1);
+        space -= sample.len() + 1;
+        selected.push(sample);
+    }
+    for line in selected.iter().rev() { tail_block.push_str(line); tail_block.push('\n'); }
+    let body_limit = max_bytes.saturating_sub(tail_block.len());
 
     let mut out = String::with_capacity(max_bytes.min(4096));
     out.push_str("[ctx diag: logs, "); push_usize(&mut out, total_lines);
@@ -134,7 +150,7 @@ pub fn compress_generic_logs(raw: &str, max_bytes: usize) -> String {
     for &idx in &order {
         let t = &templates[idx];
         let extra = t.sample.len() + if t.count > 1 { 20 } else { 2 };
-        if emitted > 0 && out.len().saturating_add(extra) > body_limit { break; }
+        if out.len().saturating_add(extra) > body_limit { break; }
         out.push_str(&t.sample);
         if t.count > 1 { out.push_str(" (\u{00d7}"); push_usize(&mut out, t.count); out.push(')'); }
         out.push('\n');
@@ -144,12 +160,7 @@ pub fn compress_generic_logs(raw: &str, max_bytes: usize) -> String {
     if omitted > 0 && out.len().saturating_add(40) <= body_limit {
         out.push_str("... (+"); push_usize(&mut out, omitted); out.push_str(" more templates omitted)\n");
     }
-    if out.len().saturating_add(24) < max_bytes {
-        for line in tail_block.lines() {
-            if out.len().saturating_add(line.len() + 1) > max_bytes { break; }
-            out.push_str(line); out.push('\n');
-        }
-    }
+    out.push_str(&tail_block);
     truncate_utf8_bytes(&mut out, max_bytes);
     out
 }
@@ -232,7 +243,7 @@ fn match_ipv4_opt_port(b: &[u8], i: usize) -> Option<usize> {
     Some(j)
 }
 
-fn score_severity(b: &[u8]) -> u8 {
+pub(super) fn score_severity(b: &[u8]) -> u8 {
     const T4: &[&[u8]] = &[b"fatal", b"panic", b"critical", b"segfault"];
     const T3: &[&[u8]] = &[b"error", b"fail", b"exception"];
     const T2: &[&[u8]] = &[b"denied", b"refused", b"timeout", b"timed out", b"killed"];
@@ -269,6 +280,13 @@ mod tests {
         let malformed = format!("\x1b]0;{}TAIL", "x".repeat(320));
         let cleaned = strip_ansi_and_cr(&malformed);
         assert!(cleaned.ends_with("TAIL") && cleaned.len() < malformed.len());
+    }
+
+    #[test]
+    fn tail_keeps_the_last_message_with_a_tight_budget_and_no_newline() {
+        let raw = format!("{}final reason", "α".repeat(5000));
+        let out = compress_generic_logs(&raw, 512);
+        assert!(out.len() <= 512 && out.ends_with("final reason\n"));
     }
 
     #[test]

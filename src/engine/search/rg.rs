@@ -5,12 +5,12 @@ use super::{
 use crate::base::platform::{hidden_command, probe_tool_available, resolve_tool};
 use crate::base::simd::search_lines_literals;
 use crate::engine::is_searchable_source_file;
-use crate::store::should_skip_dir;
+use crate::store::paths::{should_skip_dir, EXCLUDED_DIRS};
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::process::Command;
 use std::process::{Child, ExitStatus, Stdio};
 use std::sync::mpsc::{self, SyncSender};
@@ -55,8 +55,8 @@ fn run_rg_once(
     cmd.args([
         "--no-config", "--threads=1", "--with-filename", "--null", "--line-number",
         "--no-heading", "--color=never", "--line-buffered", "--smart-case", "--max-count=25",
-        "--glob=!**/.git/**", "--glob=!**/build*/**", "--glob=!**/node_modules/**", "--glob=!**/target/**",
     ]);
+    cmd.args(EXCLUDED_DIRS.iter().map(|name| format!("--glob=!**/{name}/**")));
     if fixed_strings {
         cmd.arg("--fixed-strings");
     }
@@ -359,9 +359,8 @@ fn run_git_grep_once(
     }
     cmd.arg(if fixed_strings { "-F" } else { "-E" });
     cmd.arg("-e").arg(query);
-    if !rel_roots.is_empty() {
-        cmd.arg("--").args(rel_roots);
-    }
+    cmd.arg("--").args(rel_roots);
+    cmd.args(EXCLUDED_DIRS.iter().map(|name| format!(":(exclude,glob)**/{name}/**")));
     let _permit = collection
         .svc
         .subproc_sem
@@ -713,6 +712,51 @@ mod tests {
             collect_rg_output(SearchProcess(child), &mut collection, false, None, false),
             Err(RgError::Timeout)
         ));
+    }
+
+    #[test]
+    fn search_backends_keep_build_scripts_and_gradle_sources() {
+        let dir = std::env::temp_dir().join(format!(
+            "ctx-search-build-{}-{}", std::process::id(), crate::store::now_ms_u64()
+        ));
+        let sources = [
+            "build.rs", "build.zig", "build.gradle", "app/build.gradle.kts",
+            "buildSrc/src/Plugin.kt", "build-logic/src/Plugin.kt", "src/build",
+        ];
+        for rel in sources.into_iter().chain([
+            "build/noise.rs", "app/build/generated/Api.kt", "buildSrc/build/classes/Plugin.kt",
+            "cmake-build-debug/noise.c", "app/target/noise.rs", "zig-out/noise.zig",
+        ]) {
+            let path = dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "BuildMarker\n").unwrap();
+        }
+        let svc = BrokerService::new_ephemeral_inproc(dir.join("snapshot"));
+        let ws = svc.allowlist.register_hint(&dir, true).unwrap();
+        let roots = std::slice::from_ref(&ws);
+        let collection = || new_collection(&svc, Some(&dir), Instant::now() + SEARCH_TIMEOUT, 20);
+        let check = |results: &SearchCollection<'_>| {
+            assert_eq!(results.hits.len(), sources.len());
+            for rel in sources {
+                assert!(results.hits.iter().any(|h| h.path == ws.join(rel)), "missing {rel}");
+            }
+        };
+        let mut fallback = collection();
+        search_without_rg("BuildMarker", roots, &mut fallback).unwrap();
+        check(&fallback);
+        if probe_tool_available("rg").is_some() {
+            let mut rg = collection();
+            run_rg_once("BuildMarker", roots, &mut rg, false).unwrap();
+            check(&rg);
+        }
+        if hidden_command(resolve_tool("git")).arg("-C").arg(&dir).args(["init", "-q"])
+            .status().is_ok_and(|s| s.success())
+        {
+            let mut git = collection();
+            run_git_grep("BuildMarker", roots, &mut git).unwrap();
+            check(&git);
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -7,6 +7,7 @@ use std::fmt::Write;
 use std::path::Path;
 
 const TOP_FN_LIMIT: usize = 5;
+const ASM_FN_LIMIT: usize = 32;
 
 fn write_delta_u64(out: &mut String, before: u64, after: u64) {
     if after > before {
@@ -89,6 +90,29 @@ pub(super) fn write_asm_counts(out: &mut String, asm_path: &Path, counts: &AsmCo
         counts.rep_stos,
         counts.indirect_callq
     );
+    let _ = write!(out, "arch: {}\ninsns={}, vzeroupper={}", counts.arch.name(), counts.total_insns, counts.vzeroupper);
+    for (metric, value) in counts.metrics() {
+        let _ = write!(out, ", {metric}={value}");
+    }
+    out.push('\n');
+    if !counts.per_fn_insns.is_empty() {
+        let _ = writeln!(out, "instructions by function ({}):", counts.per_fn_insns.len());
+        for (name, n) in counts.per_fn_insns.iter().take(ASM_FN_LIMIT) {
+            let _ = writeln!(out, "- {name}: {n}");
+        }
+        if counts.per_fn_insns.len() > ASM_FN_LIMIT {
+            let _ = writeln!(out, "- ... {} more functions", counts.per_fn_insns.len() - ASM_FN_LIMIT);
+        }
+    }
+    if !counts.edges.is_empty() {
+        out.push_str("direct transfers:\n");
+        for (from, action, to) in &counts.edges {
+            let _ = writeln!(out, "- {from} -> {to} ({action})");
+        }
+        if counts.edges_truncated {
+            out.push_str("- ... additional transfers omitted\n");
+        }
+    }
 }
 
 pub(super) fn write_asm_diff(
@@ -100,6 +124,7 @@ pub(super) fn write_asm_diff(
 ) {
     let _ = writeln!(out, "baseline_asm: {}", baseline_asm_path.display());
     let _ = writeln!(out, "asm: {}", asm_path.display());
+    let _ = writeln!(out, "arch: {} -> {}", baseline.arch.name(), after.arch.name());
     let _ = write!(out, "asm deltas: Δinsns=");
     write_delta_usize(out, baseline.total_insns, after.total_insns);
     let _ = write!(out, ", Δvzeroupper=");
@@ -114,6 +139,12 @@ pub(super) fn write_asm_diff(
     write_delta_usize(out, baseline.rep_stos, after.rep_stos);
     let _ = write!(out, ", Δindirect_callq=");
     write_delta_usize(out, baseline.indirect_callq, after.indirect_callq);
+    out.push('\n');
+    out.push_str("instruction deltas:");
+    for ((name, before), (_, value)) in baseline.metrics().into_iter().zip(after.metrics()) {
+        let _ = write!(out, " Δ{name}=");
+        write_delta_usize(out, before, value);
+    }
     out.push('\n');
 
     if !baseline.per_fn_insns.is_empty() || !after.per_fn_insns.is_empty() {

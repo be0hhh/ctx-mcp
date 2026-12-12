@@ -1,4 +1,4 @@
-# CTX Benchmarks (`v2.5.0` – `v2.5.5`)
+# CTX Benchmarks
 
 Headline positioning, quota-drain summary, and full-session Native vs CTX totals are in the
 [main README](../README.md#savings-at-a-glance-native-vs-ctx-v250).
@@ -208,6 +208,31 @@ Ten parallel headless Antigravity (`agy`) sessions solving distinct two-anchor r
 | **`multiagent` (`v2.5.3`)** | **31.15 s (−3.6%)** | **317,487 (−12.6%)** | **182,006 (−22.1%)** | 135,481 (+4.3%) | **17,597 (−8.1%)** (14,761) | **0 (−100.0%)** | **14** | **20/20 (100.0%)** |
 
 <sub>*Across 10 separate sessions, ~130k of uncached input is the fixed host system prompt; dynamic code context ingested into the model dropped by ~50% (`~103k → ~52k` uncached) even on short two-anchor lookups, with zero `read_file` calls and 100% citation accuracy.*</sub>
+
+## Mixed repository comparison with v2.6.0
+
+The [Linux CI job](../.github/workflows/ci.yml) builds the same `ctx-bench`
+harness against the candidate and a pinned v2.6.0 checkout. Both builds read
+one temporary workspace of 64 modules with 704 source files and 576 manifests.
+The job uses GNU `/usr/bin/time`, makes no model calls and uploads the
+`ctx-mixed` artifact. The command after both builds is
+
+```bash
+target/release/ctx-bench mixed --ctx-bin target/release/ctx \
+  --baseline-bin target/v260/target/release/ctx --json
+```
+
+Each scenario reports both measurements and numeric deltas (candidate minus
+baseline). The source and manifest processes each time a cold workspace index,
+its cached lookup, and two outline passes over the named files. Cold refers to
+the broker cache. The operating system page cache stays intact. Parser timing
+excludes file reads and line scanning. The report includes symbol counts,
+outline bytes, cache usage and peak process RSS in KiB.
+
+The long-log scenario times a separate `ctx diag --file` process including
+startup. Its compiler error follows more than 8 MiB of progress messages. The
+candidate must preserve the error. CI records how the baseline handled it.
+These single-run timings describe that runner and have no speed threshold.
 
 ## Reproduce
 

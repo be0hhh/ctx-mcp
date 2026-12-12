@@ -1,7 +1,7 @@
 //! Arena-packed workspace file index with identity-hashed name/stem buckets,
 //! trigram-Bloom path suffix search, and ancestor directory-suffix resolution.
 
-use super::paths::{is_multimodal_or_binary_ext, should_skip_dir};
+use super::paths::{has_excluded_parent, is_multimodal_or_binary_ext, should_skip_dir};
 use super::{now_ms, RamStore};
 use crate::base::platform::{hidden_command, probe_tool_available, resolve_tool};
 use crate::base::security::{find_superproject_root, is_sensitive_path_lexical};
@@ -292,7 +292,8 @@ fn collect_git_workspace_rel_paths(
         } else {
             format!("{prefix}/{norm_entry}")
         };
-        if rel.split('/').any(should_skip_dir) {
+        let rel_path = Path::new(&rel);
+        if has_excluded_parent(rel_path) {
             continue;
         }
         let abs = root.join(&rel);
@@ -304,7 +305,10 @@ fn collect_git_workspace_rel_paths(
         }
         if meta.is_dir() {
             // Tracked git submodule gitlink (no trailing slash) — recurse one level cleanly.
-            if depth == 0 && abs.join(".git").exists() {
+            if depth == 0
+                && !rel_path.file_name().and_then(|s| s.to_str()).is_some_and(should_skip_dir)
+                && abs.join(".git").exists()
+            {
                 let _ = collect_git_workspace_rel_paths(root, &abs, &rel, 1, deadline, out);
             }
             continue;
@@ -858,10 +862,38 @@ mod tests {
         fs::write(dir.join("ignored_dir/skip.rs"), "fn skip() {}\n").unwrap();
         fs::write(dir.join("src/live.rs"), "fn live() {}\n").unwrap();
 
+        let sources = [
+            "build.gradle", "app/build.gradle.kts", "build.rs", "build.zig", "build.zig.zon",
+            "buildSrc/src/Plugin.kt", "build-logic/build.gradle.kts", "builders/build.sh",
+            "src/target", "src/build", "Cargo.lock", "go.work.sum", "src/app.go",
+            "Portal.csproj", "Portal.slnx", "Directory.Build.props", "Directory.Build.targets",
+            "src/script.fsx", "src/kernel.nasm", "src/infra.hcl", "infra/main.tf", "query.gql",
+            "src/ui.jsx", "src/ui.ts", "src/ui.mts", "src/ui.cts", "src/ui.cjs", "src/ui.mjs",
+        ];
+        let generated = [
+            "build/output.rs", "app/build/generated/Api.kt", "buildSrc/build/classes/Plugin.kt",
+            "app/.gradle/task.log", "zig-out/lib/a.zig", "cmake-build-debug/probe.c",
+            "build-release/generated.hpp", "crate/target/generated.rs",
+        ];
+        for rel in sources.iter().chain(&generated) {
+            let path = dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "sample\n").unwrap();
+        }
+        let check = |rels: &[&str]| {
+            for rel in &sources {
+                assert!(rels.contains(rel), "missing {rel}: {rels:?}");
+            }
+            for rel in &generated {
+                assert!(!rels.contains(rel), "unexpected {rel}: {rels:?}");
+            }
+        };
+
         let canon = fs::canonicalize(&dir).unwrap();
         // 1. Non-git workspace still skips nested `.git` checkout (`ccxt-rs/`).
         let non_git = build_workspace_index(&canon);
         let non_git_rels: Vec<&str> = non_git.entries.iter().map(|e| non_git.rel_str(e)).collect();
+        check(&non_git_rels);
         assert!(non_git_rels.contains(&"src/live.rs"), "{non_git_rels:?}");
         assert!(!non_git_rels.iter().any(|r| r.starts_with("ccxt-rs/")), "{non_git_rels:?}");
 
@@ -873,6 +905,11 @@ mod tests {
             .status()
             .is_ok_and(|s| s.success());
         if git_ok {
+            // Cover cached files as well as untracked files. Global ignore
+            // rules must not hide lockfiles or generated fixtures from Git.
+            assert!(hidden_command(resolve_tool("git"))
+                .arg("-C").arg(&dir).args(["add", "-f", "--"])
+                .args(sources).args(generated).status().unwrap().success());
             let _ = hidden_command(resolve_tool("git"))
                 .arg("-C")
                 .arg(dir.join("ccxt-rs"))
@@ -880,6 +917,7 @@ mod tests {
                 .status();
             let git_idx = build_workspace_index(&canon);
             let rels: Vec<&str> = git_idx.entries.iter().map(|e| git_idx.rel_str(e)).collect();
+            check(&rels);
             assert!(rels.contains(&"src/live.rs"), "{rels:?}");
             assert!(!rels.iter().any(|r| r.starts_with("ignored_dir/")), "{rels:?}");
             assert!(!rels.iter().any(|r| r.starts_with("ccxt-rs/")), "{rels:?}");

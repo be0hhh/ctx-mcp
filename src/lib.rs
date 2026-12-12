@@ -11,6 +11,7 @@ pub mod hooks;
 pub mod install;
 pub mod mcp;
 pub mod parser;
+pub mod project;
 pub mod rpc;
 pub mod store;
 

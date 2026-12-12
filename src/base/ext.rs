@@ -25,6 +25,16 @@ pub trait ProjectPolicy: Send + Sync {
         None
     }
 
+    /// Claim a project build before generic discovery. The path is canonical.
+    /// Return Some(Err(...)) to block a fallback to any generic builder.
+    fn build_route(
+        &self,
+        _path: &Path,
+        _request: &crate::project::Request,
+    ) -> Option<Result<crate::project::Recipe, String>> {
+        None
+    }
+
     /// Returns true if project-specific rules apply to `ws_root`.
     #[allow(dead_code)]
     fn is_workspace_active(&self, _ws_root: &Path) -> bool {

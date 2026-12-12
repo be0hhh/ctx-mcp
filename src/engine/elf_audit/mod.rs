@@ -3,12 +3,14 @@
 mod asm;
 mod diff;
 mod elf;
+mod isa;
 
 use crate::rpc::BrokerService;
 use crate::store::resolve_input_path;
 use asm::{scan_asm_file, AsmCounts};
 use diff::{render_elf_diff, write_asm_counts, write_asm_diff};
 use elf::{inspect_elf64_file, ElfAudit};
+use isa::Arch;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +22,40 @@ fn admit_path(svc: &BrokerService, raw: &str, root: &Path) -> Result<PathBuf, St
 
 fn trim_non_empty(opt: Option<&str>) -> Option<&str> {
     opt.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn admitted_asm(
+    svc: &BrokerService, raw: &str, root: &Path, arch: Arch,
+) -> Result<(PathBuf, AsmCounts), String> {
+    let path = admit_path(svc, raw, root)?;
+    let counts = scan_asm_file(&path, arch)?;
+    Ok((path, counts))
+}
+
+/// Inspect existing text only. No assembler, disassembler or ELF is required.
+pub fn op_asm_audit(
+    svc: &BrokerService,
+    asm_path: &str,
+    baseline_asm_path: Option<&str>,
+    arch: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<String, String> {
+    if asm_path.trim().is_empty() {
+        return Err("provide an ASM text path".to_owned());
+    }
+    let arch = Arch::parse(arch)?;
+    let root = cwd.map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let (path, counts) = admitted_asm(svc, asm_path, &root, arch)?;
+    let mut out = String::from("static-only ASM audit\nstatus: available\n");
+    if let Some(raw) = trim_non_empty(baseline_asm_path) {
+        let (base_path, before) = admitted_asm(svc, raw, &root, arch)?;
+        write_asm_diff(&mut out, &base_path, &before, &path, &counts);
+    } else {
+        write_asm_counts(&mut out, &path, &counts);
+    }
+    out.push_str("Static instruction counts do not establish latency or runtime behavior.\n");
+    Ok(out)
 }
 
 fn render_elf_audit(
@@ -84,10 +120,7 @@ pub fn op_elf_audit_with_baseline(
     let canon_elf = admit_path(svc, elf_path, &root)?;
     let audit = inspect_elf64_file(&canon_elf)?;
     let asm_result = trim_non_empty(asm_path)
-        .map(|raw| {
-            let p = admit_path(svc, raw, &root)?;
-            Ok::<_, String>((p.clone(), scan_asm_file(&p)?))
-        })
+        .map(|raw| admitted_asm(svc, raw, &root, Arch::from_machine(audit.e_machine)))
         .transpose()?;
     let baseline_elf_result = trim_non_empty(baseline_elf_path)
         .map(|raw| {
@@ -100,8 +133,8 @@ pub fn op_elf_audit_with_baseline(
             if asm_result.is_none() {
                 return Err("baseline_asm_path requires asm_path".to_string());
             }
-            let p = admit_path(svc, raw, &root)?;
-            Ok((p.clone(), scan_asm_file(&p)?))
+            let machine = baseline_elf_result.as_ref().map_or(audit.e_machine, |(_, base)| base.e_machine);
+            admitted_asm(svc, raw, &root, Arch::from_machine(machine))
         })
         .transpose()?;
 
@@ -239,6 +272,54 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn asm_file_extension_distinguishes_gas_statements_and_nasm_comments() {
+        let dir = temp_test_dir("dialect");
+        for ext in ["S", "s", "asm", "nasm"] {
+            let path = dir.join(format!("kernel.{ext}"));
+            fs::write(&path, "run: xor %rdx,%rdx; divq %rcx; ret # ; call hidden\n\
+                .ascii \"; divq %rcx\" /* ; call hidden */\n").unwrap();
+            let c = scan_asm_file(&path, Arch::X86).unwrap();
+            let expected = if matches!(ext, "s" | "S") { (3, 1) } else { (1, 0) };
+            assert_eq!((c.total_insns, c.integer_divisions), expected, "{ext}");
+            assert_eq!(c.per_fn_insns["run"], expected.0);
+            assert_eq!(c.direct_calls, 0);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn standalone_asm_admits_both_inputs_and_diffs_named_functions_without_an_elf() {
+        let dir = temp_test_dir("asm");
+        let outside = temp_test_dir("unadmitted");
+        fs::write(dir.join("before.s"), "entry: ret\n").unwrap();
+        fs::write(dir.join("after.s"), "entry: bl Next\nudiv x0, x0, x1\nret\n").unwrap();
+        fs::write(dir.join("binary.o"), b"\x7fELF\0\0").unwrap();
+        fs::write(outside.join("other.s"), "private: nop\n").unwrap();
+        let svc = BrokerService::new_ephemeral_inproc(dir.join("snapshot"));
+        svc.allowlist.register_hint(&dir, true).unwrap();
+        let view = |path, base, arch| op_asm_audit(&svc, path, base, arch, Some(&dir));
+        let report = view("after.s", None, None).unwrap();
+        let diff = view("after.s", Some("before.s"), Some("arm64")).unwrap();
+        let leak = outside.join("other.s").to_string_lossy().into_owned();
+        assert!(view(&leak, None, None).is_err());
+        assert!(view("after.s", Some(&leak), None).is_err());
+        assert!(view("after.s", None, Some("unknown")).is_err());
+        assert!(view("binary.o", None, None).is_err());
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+        for needle in ["static-only ASM audit", "arch: aarch64", "insns=3", "direct_calls=1",
+            "integer_divisions=1", "- entry: 3", "- entry -> Next (call)"]
+        {
+            assert!(report.contains(needle), "{needle} missing from {report}");
+        }
+        for needle in ["arch: aarch64 -> aarch64", "Δinsns=+2", "Δdirect_calls=+1",
+            "Δinteger_divisions=+1", "- entry: +2 (1 -> 3)"]
+        {
+            assert!(diff.contains(needle), "{needle} missing from {diff}");
+        }
     }
 
     #[test]

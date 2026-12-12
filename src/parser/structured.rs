@@ -1,4 +1,4 @@
-//! Structural outline parsers for CMake, Markdown/MDX, TOML, JSON/JSONC, YAML, and SQL.
+//! Structural outline parsers for CMake, Markdown/MDX, JSON/JSONC, YAML, and SQL.
 
 use super::{compact_ws, SymbolKind, SymbolSpan, MAX_MARKDOWN_HEADING_BYTES};
 use crate::base::simd::line_slice_at;
@@ -89,23 +89,6 @@ pub(super) fn parse_markdown(text: &str, line_offsets: &[u32]) -> Vec<SymbolSpan
     }
     while let Some((_, idx)) = stack.pop() {
         symbols[idx].end_line = total_lines.max(symbols[idx].start_line);
-    }
-    symbols
-}
-
-pub(super) fn parse_toml(text: &str, line_offsets: &[u32]) -> Vec<SymbolSpan> {
-    let total_lines = line_offsets.len() as u32;
-    let mut symbols: Vec<SymbolSpan> = Vec::new();
-    for line_no in 1..=total_lines {
-        let trimmed = line_slice_at(text, line_offsets, line_no).trim();
-        if trimmed.starts_with('[') && trimmed.contains(']') {
-            if let Some(last) = symbols.last_mut() {
-                last.end_line = line_no.saturating_sub(1).max(last.start_line);
-            }
-            let end = trimmed.rfind(']').unwrap_or(trimmed.len());
-            let name = trimmed[1..end].trim_matches('[').trim();
-            symbols.push(SymbolSpan { kind: SymbolKind::Table, name: name.into(), signature: trimmed.into(), start_line: line_no, end_line: total_lines });
-        }
     }
     symbols
 }

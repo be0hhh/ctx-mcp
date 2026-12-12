@@ -115,6 +115,23 @@ pub(super) fn parse_cpp(text: &str, line_offsets: &[u32]) -> Vec<SymbolSpan> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        let trimmed = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim_start();
+        if brace_stack.is_empty() && pending_buf.is_empty() {
+            if let Some(name) = trimmed.strip_prefix("module ").and_then(|s| s.strip_suffix(';')) {
+                let name = name.trim();
+                if !name.is_empty() && !name.starts_with(':')
+                    && name.bytes().all(|b| is_ident_char(b) || matches!(b, b'.' | b':'))
+                {
+                    symbols.push(SymbolSpan {
+                        kind: SymbolKind::Mod,
+                        name: name.into(),
+                        signature: compact_ws(line_slice_at(text, line_offsets, line_no), 110),
+                        start_line: line_no,
+                        end_line: line_no,
+                    });
+                }
+            }
+        }
 
         let scope_allows_decl = non_ns_depth <= 1;
 

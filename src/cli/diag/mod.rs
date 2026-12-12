@@ -2,18 +2,21 @@
 //! Dispatches structured compiler/linker/test diagnostics -> large JSON/NDJSON ->
 //! template-deduplicated generic logs, with ANSI/CR cleanup and exit-0 summary collapse.
 
+mod capture;
 pub mod compiler;
 pub mod json_compact;
 pub mod logs;
+
+pub use capture::compress_reader;
+pub(crate) use capture::{run_listing, run_prepared};
+use capture::run_diag_command;
 
 use crate::base::security::is_sensitive_path_with_ws;
 use crate::base::simd::push_usize;
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Mutex;
 
 pub const MAX_LOG_BYTES: u64 = 8 << 20;
 pub const DEFAULT_MAX_BYTES: usize = 8192;
@@ -70,18 +73,17 @@ pub fn run_diag_cli(args: &[String]) -> i32 {
         return code;
     }
 
-    let mut buf = Vec::new();
     let read_res = match file_path.as_deref() {
         Some(p) if is_sensitive_path_with_ws(Path::new(p), Some(&cwd), false) => Err(format!("REFUSED sensitive log path `{p}`")),
         Some(p) => fs::File::open(p)
             .map_err(|e| format!("cannot open `{p}`: {e}"))
-            .and_then(|f| f.take(MAX_LOG_BYTES).read_to_end(&mut buf).map_err(|e| format!("read `{p}`: {e}"))),
-        None => io::stdin().take(MAX_LOG_BYTES).read_to_end(&mut buf).map_err(|e| format!("read stdin: {e}")),
+            .and_then(|f| compress_reader(f, &cwd, max_errors, ctx, hashes, max_bytes).map_err(|e| format!("read `{p}`: {e}"))),
+        None => compress_reader(io::stdin().lock(), &cwd, max_errors, ctx, hashes, max_bytes).map_err(|e| format!("read stdin: {e}")),
     };
-    if let Err(e) = read_res { eprintln!("ctx diag: {e}"); return 1; }
-    let out = compress_diagnostics_capped(&String::from_utf8_lossy(&buf), &cwd, max_errors, ctx, hashes, max_bytes);
-    print_with_nl(&out);
-    0
+    match read_res {
+        Ok(out) => { print_with_nl(&out); 0 }
+        Err(e) => { eprintln!("ctx diag: {e}"); 1 }
+    }
 }
 
 fn print_with_nl(out: &str) {
@@ -100,30 +102,21 @@ pub fn compress_diagnostics_capped(
     raw: &str, cwd: &Path, max_errors: usize, context_lines: usize, hashes: bool, max_bytes: usize,
 ) -> String {
     let cap = max_bytes.max(256);
+    if raw.len() > MAX_LOG_BYTES as usize {
+        return compress_reader(raw.as_bytes(), cwd, max_errors, context_lines, hashes, cap)
+            .unwrap_or_else(|e| format!("ctx diag: {e}"));
+    }
     if let Some(out) = compiler::try_compress_compiler_and_tests(raw, cwd, max_errors, context_lines, hashes, cap) {
         return out;
     }
+    compress_unstructured(raw, cap)
+}
+
+fn compress_unstructured(raw: &str, cap: usize) -> String {
     if json_compact::looks_like_large_json_or_ndjson(raw) {
         return json_compact::compress_json_output(raw, cap);
     }
     logs::compress_generic_logs(raw, cap)
-}
-
-fn spawn_cmd(program: &str, args: &[String]) -> Command {
-    let mut cmd = crate::base::platform::hidden_command(program);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-    cmd
-}
-
-fn drain_capped(mut reader: impl Read, shared: &Mutex<Vec<u8>>, cap: usize) {
-    let mut chunk = [0u8; 8192];
-    while let Ok(n) = reader.read(&mut chunk) {
-        if n == 0 { break; }
-        if let Ok(mut buf) = shared.lock() {
-            let avail = cap.saturating_sub(buf.len());
-            if avail > 0 { buf.extend_from_slice(&chunk[..n.min(avail)]); }
-        }
-    }
 }
 
 fn is_ok_test_summary(t: &str) -> bool {
@@ -133,10 +126,9 @@ fn is_ok_test_summary(t: &str) -> bool {
         || t.starts_with("--- PASS:") || t.starts_with("ok  \t")
 }
 
-fn format_ok_summary(combined: &str, max_bytes: usize) -> String {
-    let (mut total_lines, mut summaries, mut tail) = (0usize, Vec::<String>::new(), VecDeque::with_capacity(6));
+fn format_ok_summary(combined: &str, total_lines: usize, max_bytes: usize) -> String {
+    let (mut summaries, mut tail) = (Vec::<String>::new(), VecDeque::with_capacity(6));
     for raw_line in combined.lines() {
-        total_lines += 1;
         let clean = logs::strip_ansi_and_cr(raw_line);
         let trimmed_end = logs::clip_str(clean.trim_end(), 512);
         let trimmed = trimmed_end.trim();
@@ -160,29 +152,6 @@ fn format_ok_summary(combined: &str, max_bytes: usize) -> String {
     }
     logs::truncate_utf8_bytes(&mut out, max_bytes);
     out
-}
-
-fn run_diag_command(
-    cmd_parts: &[String], cwd: &Path, max_errors: usize, ctx: usize, hashes: bool, max_bytes: usize,
-) -> (i32, String) {
-    let mut child = match spawn_cmd(&cmd_parts[0], &cmd_parts[1..]).spawn() {
-        Ok(c) => c,
-        Err(e) => { eprintln!("ctx diag: failed to spawn `{}`: {e}", cmd_parts[0]); return (1, String::new()); }
-    };
-    let (stdout, stderr, shared) = (child.stdout.take(), child.stderr.take(), Mutex::new(Vec::<u8>::new()));
-    std::thread::scope(|scope| {
-        let err_h = stderr.map(|r| scope.spawn(|| drain_capped(r, &shared, MAX_LOG_BYTES as usize)));
-        if let Some(r) = stdout { drain_capped(r, &shared, MAX_LOG_BYTES as usize); }
-        if let Some(h) = err_h { let _ = h.join(); }
-    });
-    let code = match child.wait() {
-        Ok(s) => s.code().unwrap_or(1),
-        Err(e) => { eprintln!("ctx diag: wait failed: {e}"); return (1, String::new()); }
-    };
-    let buf = shared.into_inner().unwrap_or_default();
-    let combined = String::from_utf8_lossy(&buf);
-    if code == 0 { (0, format_ok_summary(&combined, max_bytes)) }
-    else { (code, compress_diagnostics_capped(&combined, cwd, max_errors, ctx, hashes, max_bytes)) }
 }
 
 #[cfg(test)]
@@ -248,6 +217,134 @@ mod tests {
         assert!(out.contains("(\u{00d7}20)") && out.contains("plain line 16\n") && out.contains("plain line 20\n"));
         assert_eq!(run_diag_cli(&sv(&["--file", "a.log", "--", "true"])), 2);
         assert_eq!(run_diag_cli(&sv(&["--"])), 2);
+    }
+
+    #[test]
+    fn grouping_preserves_distinct_messages_and_columns_at_one_location() {
+        let log = "src/a.c:3:8: error: missing type\nsrc/a.c:3:8: error: missing name\n\
+                   src/a.c:3:9: error: missing type\n./src/a.c:3:8: error: missing type\n";
+        let out = compress_diagnostics(log, Path::new("."), 15, 0, false);
+        assert!(out.contains("3 unique errors (from 4 raw"));
+        assert!(out.contains("src/a.c:3:8: missing type (+1 similar)"));
+        assert!(out.contains("src/a.c:3:8: missing name"));
+        assert!(out.contains("src/a.c:3:9: missing type"));
+    }
+
+    #[test]
+    fn streaming_keeps_the_middle_and_final_error_past_eight_mib() {
+        use std::io::Read;
+        let padding = || io::repeat(b'x').take((MAX_LOG_BYTES >> 1) + 1024);
+        let log = b"a.c:3:1: error: first cause\n".as_slice()
+            .chain(padding())
+            .chain(b"\ne: src/b.kt:4:5 Middle cause\n".as_slice())
+            .chain(padding())
+            .chain(b"\nlast.s:7: Error: bad operand".as_slice());
+        let out = compress_reader(log, Path::new("."), 15, 0, false, 512).unwrap();
+        assert!(out.len() <= 512 && out.contains("3 unique errors"));
+        assert!(out.contains("a.c:3:1: first cause") && out.contains("src/b.kt:4:5: Middle cause"));
+        assert!(out.contains("last.s:7: bad operand"));
+    }
+
+    #[test]
+    fn structured_reports_keep_gradle_and_make_causes_after_large_progress_logs() {
+        use std::io::Read;
+        let tmp = TempDir::new();
+        for (suffix, expected) in [
+            ("* What went wrong:\nExecution failed for task ':compileJava'.\n> Could not resolve dependency xyz",
+             "> Could not resolve dependency xyz"),
+            ("make: *** [Makefile:24: app] Error 2", "make: *** [Makefile:24: app] Error 2"),
+        ] {
+            let log = b"a.c:2: error: first failure\n".as_slice()
+                .chain(io::repeat(b'x').take(MAX_LOG_BYTES + 1024))
+                .chain(b"\n".as_slice()).chain(suffix.as_bytes())
+                .chain(b"\n\nPRIVATE_SOURCE_LINE=do_not_print\n".as_slice());
+            let out = compress_reader(log, &tmp.0, 15, 2, false, 512).unwrap();
+            assert!(out.contains("a.c:2: first failure") && out.contains(expected), "{out}");
+            assert!(out.len() <= 512 && !out.contains("PRIVATE_SOURCE_LINE"));
+        }
+    }
+
+    #[test]
+    fn failed_make_target_does_not_double_count_a_compiler_error() {
+        for target in ["Makefile:2: all", "all"] {
+            let log = format!("x.c:2: error: too few arguments\nmake: *** [{target}] Error 1\n");
+            let out = compress_diagnostics_capped(&log, Path::new("."), 1, 2, false, 512);
+            assert!(out.contains("1 unique errors") && out.contains("too few arguments"), "{out}");
+            assert!(out.contains(&format!("Failed target: make: *** [{target}] Error 1")));
+        }
+    }
+
+    #[test]
+    fn gradle_test_name_and_deepest_cause_survive_the_task_summary() {
+        let log = "ProbeTest > matrix_mismatch FAILED\n\n* What went wrong:\n\
+                   Execution failed for task ':test'.\n> There were failing tests.\n> Test assertion failed";
+        let out = compress_diagnostics_capped(log, Path::new("."), 15, 2, false, 512);
+        assert!(out.contains("ProbeTest > matrix_mismatch FAILED") && out.contains("Execution failed for task ':test'."), "{out}");
+        assert!(out.contains("> Test assertion failed") && out.len() <= 512);
+    }
+
+    #[test]
+    fn final_error_survives_index_and_render_limits() {
+        let mut raw = String::new();
+        for i in 1..=1100 { raw.push_str(&format!("x.c:{i}: error: previous\n")); }
+        raw.push_str("x.c:1: error: final cause\n");
+        let out = compress_diagnostics_capped(&raw, Path::new("."), 1, 0, false, 512);
+        assert!(out.len() <= 512 && out.contains("x.c:1: final cause") && !out.contains("previous"));
+    }
+
+    #[test]
+    fn reader_reports_io_failure() {
+        struct Broken;
+        impl std::io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { Err(io::Error::other("test read failure")) }
+        }
+        let err = compress_reader(Broken, Path::new("."), 15, 2, false, 512).unwrap_err();
+        assert!(err.to_string().contains("test read failure"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_and_diag_share_status_context_and_safe_sources() {
+        let tmp = TempDir::new();
+        fs::write(tmp.0.join("entry.kt"), "fun main() = bad()\n").unwrap();
+        fs::write(tmp.0.join(".env"), "NO_CONTEXT_FOR_THIS_VALUE\n").unwrap();
+        std::os::unix::fs::symlink(".env", tmp.0.join("alias.kt")).unwrap();
+        let script = r#"test -f entry.kt || exit 9
+printf 'e: entry.kt:1:14 missing symbol\n' >&2
+printf 'e: alias.kt:1:2 ignored context\n' >&2
+exit 37"#;
+        let args = sv(&["/bin/sh", "-c", script]);
+        let expected = run_diag_command(&args, &tmp.0, 15, 2, false, 8192);
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(&args[1..]);
+        for actual in [run_prepared(&mut cmd, &tmp.0, 8192), run_listing(&mut cmd, &tmp.0, 8192)] {
+            assert_eq!(actual, expected);
+            assert_eq!(actual.0, 37);
+            assert!(actual.1.contains("entry.kt:1:14: missing symbol") && actual.1.contains("fun main() = bad()"));
+            assert!(!actual.1.contains("NO_CONTEXT_FOR_THIS_VALUE"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_drains_full_pipes_and_listing_returns_only_stdout() {
+        let tmp = TempDir::new();
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(r#"printf '%09000000d\n' 0
+printf 'fail.asm:11: error: invalid instruction\n' >&2
+exit 29"#);
+        let (code, out) = run_prepared(&mut cmd, &tmp.0, 512);
+        assert_eq!(code, 29);
+        assert!(out.contains("fail.asm:11: invalid instruction"), "{out}");
+
+        let mut listing = std::process::Command::new("/bin/sh");
+        listing.env("SYMBOL", "assemble").args(["-c", r#"read line && exit 5
+printf 'warning\n' >&2
+printf '%s %s\n%0500d' "$SYMBOL" "$1" 0"#, "test", "$(exit 28)"]);
+        let (code, out) = run_listing(&mut listing, &tmp.0, 128);
+        assert_eq!(code, 0);
+        assert!(out.starts_with("assemble $(exit 28)\n"));
+        assert!(out.len() <= 128 && out.ends_with("[listing truncated]\n") && !out.contains("warning"));
     }
 
     #[cfg(unix)]

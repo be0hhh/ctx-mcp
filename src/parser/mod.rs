@@ -1,13 +1,18 @@
-//! Fast zero-dependency structural outline extractor for C/C++26 (`.c/.h/.cpp/.hpp/.ipp/...`),
-//! Rust, Python, Java, C#, Go, TypeScript/JS, Kotlin, Swift, Zig, Shell, Proto, SQL,
-//! CMake, Makefile, Dockerfile, Markdown, JSON/JSONC, YAML, and TOML using compact `SymbolKind`
-//! tokens and precomputed `line_offsets` (`0` per-line `String` allocations).
+//! Zero-dependency source and manifest outlines. Parsing and body deduplication
+//! select the same grammar from the filename and optional interpreter line.
 
+pub(crate) mod asm;
 pub mod clean;
+mod config;
 mod cpp;
+pub(crate) mod go;
 mod infra;
 mod langs;
+mod polyglot;
+pub(crate) mod shell;
 mod structured;
+pub(crate) mod toml;
+pub(crate) mod xml;
 
 pub use clean::build_cleaned_code_buffer_for_ext;
 
@@ -16,6 +21,10 @@ use std::path::Path;
 // A full heading can fill the selector budget. Keep oversized outline previews
 // distinguishable from every addressable heading, including literal ellipses.
 pub(crate) const MAX_MARKDOWN_HEADING_BYTES: usize = 256;
+// Keep dense data files within the metadata snapshot's per-file count.
+pub(crate) const MAX_OUTLINE_SYMBOLS: usize = 100_000;
+// A long table or section name can repeat on every key in a small manifest.
+pub(crate) const MAX_OUTLINE_NAME_BYTES: usize = 1 << 20;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,99 +142,140 @@ pub struct SymbolSpan {
 #[cfg(target_pointer_width = "64")]
 const _: [(); 48] = [(); std::mem::size_of::<SymbolSpan>()];
 
-/// Unified file parser classifier matching `extract_symbols` (handles `CMakeLists.txt`,
-/// `Makefile`/`GNUmakefile`/`makefile`, `Dockerfile`/`Containerfile`, and all extensions).
-/// Returns distinct non-zero tags so `CMakeLists.txt`, `notes.txt`, `Makefile`, and `Dockerfile`
-/// never collide in content-addressed body deduplication.
-pub(crate) fn file_parser_kind(path: &Path) -> u8 {
-    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let mut ext_buf = [0u8; 16];
-    let ext = lower_ext(path, &mut ext_buf);
-    file_parser_kind_from_parts(fname, ext)
+/// Paths sharing a kind must produce identical symbols for identical bytes.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(crate) enum FileKind {
+    CMake, Makefile, Dockerfile, Cpp, Python, Java, CSharp, Brace(&'static str),
+    Shell(&'static str), Assembly, Sql, Markdown, Toml, Json, Yaml, Xml,
+    GoModule, GoSum, Ini, Properties, Solution, Requirements, Gradle, Jenkins,
+    Ninja, Meson, Bazel, Hcl, ZigObject, Markup, Stylesheet,
+    Source(polyglot::Language), Unknown,
 }
 
-#[inline]
-fn file_parser_kind_from_parts(fname: &str, ext: &str) -> u8 {
-    if fname == "CMakeLists.txt" || ext == "cmake" {
-        1
-    } else if matches!(fname, "Makefile" | "GNUmakefile" | "makefile") || ext == "mk" {
-        2
-    } else if matches!(fname, "Dockerfile" | "Containerfile")
-        || fname.starts_with("Dockerfile.")
-        || fname.starts_with("Containerfile.")
-        || ext == "dockerfile"
-    {
-        3
-    } else {
-        match ext {
-            "h" | "hpp" | "ipp" | "hh" | "hxx" | "c" | "cc" | "cpp" | "cxx" | "inl" | "tpp"
-            | "cu" | "cuh" | "ixx" | "cppm" => 4,
-            "py" | "pyi" => 5,
-            "java" => 6,
-            "cs" => 7,
-            "rs" => 8,
-            "ts" | "tsx" => 9,
-            "js" | "jsx" | "mjs" | "cjs" => 10,
-            "go" => 11,
-            "kt" | "kts" => 12,
-            "swift" => 13,
-            "zig" => 14,
-            "proto" => 15,
-            "sh" | "bash" | "zsh" => 16,
-            "sql" => 17,
-            "md" | "mdx" | "markdown" => 18,
-            "toml" => 19,
-            "json" | "jsonc" => 20,
-            "yml" | "yaml" => 21,
-            _ => 22,
-        }
+pub(crate) fn file_parser_kind(path: &Path, bytes: &[u8]) -> FileKind {
+    use FileKind::*;
+    use polyglot::Language as Lang;
+
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    match name {
+        "CMakeLists.txt" => return CMake,
+        "Makefile" | "GNUmakefile" | "makefile" => return Makefile,
+        "Dockerfile" | "Containerfile" => return Dockerfile,
+        "Cargo.lock" | "rust-toolchain" => return Toml,
+        "go.mod" | "go.work" => return GoModule,
+        "go.sum" | "go.work.sum" => return GoSum,
+        "Gemfile" | "Rakefile" => return Source(Lang::Ruby),
+        "Jenkinsfile" => return Jenkins,
+        "meson.build" | "meson_options.txt" | "meson.options" => return Meson,
+        "BUILD" | "WORKSPACE" => return Bazel,
+        _ if name.starts_with("Dockerfile.") || name.starts_with("Containerfile.") => return Dockerfile,
+        _ if name.ends_with(".gradle.kts") => return Gradle,
+        _ if name.starts_with("requirements") && name.ends_with(".txt") => return Requirements,
+        _ => {}
     }
-}
-
-/// Returns `true` strictly for code source extensions (excludes `.md`/`.json`/`.toml`/`.yaml`/
-/// `.cmake`/`Makefile`/`Dockerfile`/unknown).
-pub fn is_code_source_ext(path: &Path) -> bool {
-    matches!(file_parser_kind(path), 4..=17)
-}
-
-/// Matches `clean::classify_ext` (plus Go backtick escaping distinction) for dedup key safety.
-pub(crate) fn clean_lang_tag(path: &Path) -> u8 {
     let mut ext_buf = [0u8; 16];
     let ext = lower_ext(path, &mut ext_buf);
     match ext {
-        "rs" => 1,
-        "py" | "pyi" => 2,
-        "go" => 3,
-        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" => 4,
-        _ => 0,
+        "cmake" => CMake,
+        "mk" | "mak" => Makefile,
+        "dockerfile" => Dockerfile,
+        "h" | "hpp" | "ipp" | "hh" | "hxx" | "c" | "cc" | "cpp" | "cxx" | "inl" | "tpp"
+        | "cu" | "cuh" | "ixx" | "cppm" | "cxxm" | "ccm" => Cpp,
+        "py" | "pyi" | "pyw" => Python,
+        "java" => Java,
+        "cs" | "csx" => CSharp,
+        "rs" => Brace("rs"),
+        "ts" | "tsx" | "mts" | "cts" => Brace("ts"),
+        "js" | "jsx" | "mjs" | "cjs" => Brace("js"),
+        "go" => Brace("go"),
+        "kt" | "kts" => Brace("kt"),
+        "swift" => Brace("swift"),
+        "zig" => Brace("zig"),
+        "proto" => Brace("proto"),
+        "graphql" | "graphqls" | "gql" => Brace("graphql"),
+        "s" | "asm" | "nasm" => Assembly,
+        "sql" => Sql,
+        "md" | "mdx" | "markdown" => Markdown,
+        "toml" => Toml,
+        "json" | "jsonc" => Json,
+        "yml" | "yaml" => Yaml,
+        "xml" | "csproj" | "fsproj" | "vbproj" | "slnx" | "props" | "targets"
+        | "vcxproj" | "proj" | "pom" | "xaml" => Xml,
+        "sln" => Solution,
+        "ini" | "cfg" | "conf" => Ini,
+        "properties" => Properties,
+        "gradle" => Gradle,
+        "ninja" => Ninja,
+        "bzl" | "bazel" => Bazel,
+        "hcl" | "tf" | "tfvars" => Hcl,
+        "zon" => ZigObject,
+        "htm" | "html" | "vue" | "svelte" => Markup,
+        "css" | "scss" | "sass" => Stylesheet,
+        "groovy" | "gvy" => Source(Lang::Groovy),
+        "fs" | "fsi" | "fsx" => Source(Lang::FSharp),
+        "dart" => Source(Lang::Dart),
+        "rb" | "rake" | "gemspec" => Source(Lang::Ruby),
+        "php" | "phtml" => Source(Lang::Php),
+        "lua" => Source(Lang::Lua),
+        "scala" | "sc" | "sbt" => Source(Lang::Scala),
+        "ex" | "exs" => Source(Lang::Elixir),
+        "erl" | "hrl" => Source(Lang::Erlang),
+        "hs" | "lhs" => Source(Lang::Haskell),
+        "ml" | "mli" => Source(Lang::OCaml),
+        "r" => Source(Lang::R),
+        "jl" => Source(Lang::Julia),
+        "f" | "for" | "f77" | "f90" | "f95" | "f03" | "f08" => Source(Lang::Fortran),
+        "m" | "mm" => Source(Lang::ObjectiveC),
+        "sol" => Source(Lang::Solidity),
+        "pl" | "pm" | "t" => Source(Lang::Perl),
+        "clj" | "cljs" | "cljc" => Source(Lang::Clojure),
+        "" if path.extension().is_none() && bytes.starts_with(b"#!") => {
+            let line = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
+            std::str::from_utf8(line).ok()
+                .and_then(|s| shell::interpreter(path, s))
+                .map_or(Unknown, Shell)
+        }
+        _ => shell::extension(ext).map_or(Unknown, Shell),
     }
 }
 
-pub fn extract_symbols(path: &Path, text: &str, line_offsets: &[u32]) -> Box<[SymbolSpan]> {
-    if text.is_empty() || line_offsets.is_empty() {
-        return Box::new([]);
-    }
-    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let mut ext_buf = [0u8; 16];
-    let ext = lower_ext(path, &mut ext_buf);
+/// Source extensions only. Build files, documentation and data are excluded.
+pub fn is_code_source_ext(path: &Path) -> bool {
+    use FileKind::*;
+    matches!(file_parser_kind(path, &[]),
+        Cpp | Python | Java | CSharp | Brace(_) | Source(_) | Shell(_) | Assembly | Sql)
+}
 
-    let vec = match file_parser_kind_from_parts(fname, ext) {
-        1 => structured::parse_cmake(text, line_offsets),
-        2 => infra::parse_makefile(text, line_offsets),
-        3 => infra::parse_dockerfile(text, line_offsets),
-        4 => cpp::parse_cpp(text, line_offsets),
-        5 => langs::parse_python(text, line_offsets),
-        6 => langs::parse_java_cs(text, line_offsets, false),
-        7 => langs::parse_java_cs(text, line_offsets, true),
-        8..=15 => langs::parse_brace_lang(text, line_offsets, ext),
-        16 => langs::parse_shell(text, line_offsets),
-        17 => structured::parse_sql(text, line_offsets),
-        18 => structured::parse_markdown(text, line_offsets),
-        19 => structured::parse_toml(text, line_offsets),
-        20 => structured::parse_json(text, line_offsets),
-        21 => structured::parse_yaml(text, line_offsets),
-        _ => Vec::new(),
+pub(crate) fn clean_lang_tag(path: &Path) -> u8 {
+    clean::language_tag(lower_ext(path, &mut [0; 16]))
+}
+
+pub fn extract_symbols(path: &Path, text: &str, line_offsets: &[u32]) -> Box<[SymbolSpan]> {
+    use FileKind::*;
+    if text.is_empty() || line_offsets.is_empty() { return Box::new([]); }
+    let mut vec = match file_parser_kind(path, text.as_bytes()) {
+        CMake => structured::parse_cmake(text, line_offsets),
+        Makefile => infra::parse_makefile(text, line_offsets),
+        Dockerfile => infra::parse_dockerfile(text, line_offsets),
+        Cpp => cpp::parse_cpp(text, line_offsets),
+        Python => langs::parse_python(text, line_offsets),
+        Java => langs::parse_java_cs(text, line_offsets, false),
+        CSharp => langs::parse_java_cs(text, line_offsets, true),
+        Brace(ext) => langs::parse_brace_lang(text, line_offsets, ext),
+        Shell(_) => shell::parse_shell_for(path, text, line_offsets),
+        Assembly => asm::parse_asm(text, line_offsets, lower_ext(path, &mut [0; 16])),
+        Sql => structured::parse_sql(text, line_offsets),
+        Markdown => structured::parse_markdown(text, line_offsets),
+        Toml => toml::parse(text, line_offsets),
+        Json => structured::parse_json(text, line_offsets),
+        Yaml => structured::parse_yaml(text, line_offsets),
+        Xml => xml::parse(text, line_offsets),
+        GoModule => go::parse(text, line_offsets),
+        Source(lang) => polyglot::parse(text, line_offsets, lang),
+        Unknown => Vec::new(),
+        kind => config::parse(text, line_offsets, kind),
     };
+    vec.truncate(MAX_OUTLINE_SYMBOLS);
     vec.into_boxed_slice()
 }
 
@@ -273,6 +323,108 @@ pub fn is_ident_char(b: u8) -> bool {
 mod tests {
     use super::*;
     use crate::base::simd::scan_source_bytes;
+
+    fn symbols(file: &str, text: &str) -> Box<[SymbolSpan]> {
+        let source = scan_source_bytes(text.as_bytes().to_vec()).unwrap();
+        extract_symbols(Path::new(file), text, &source.line_offsets)
+    }
+
+    #[test]
+    fn repeated_prefix_budget_includes_indexed_aliases_and_ini_sections() {
+        let section = "x".repeat(900);
+        let keys: String = (0..2_000).map(|i| format!("k{i:04}=1\n")).collect();
+        for (file, header) in [
+            ("build.toml", format!("[[{section}]]")),
+            ("settings.ini", format!("[{section}]")),
+            ("settings.properties", format!("[{section}]")),
+        ] {
+            let got = symbols(file, &format!("{header}\n{keys}"));
+            let total: usize = got.iter().map(|s| s.name.len()).sum();
+            assert!((MAX_OUTLINE_NAME_BYTES - 2_048..=MAX_OUTLINE_NAME_BYTES).contains(&total));
+            assert_eq!(got[0].end_line, got.last().unwrap().end_line);
+            if file.ends_with(".toml") {
+                assert!(got.last().unwrap().name.contains("[0]."));
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_keys_and_task_names_have_source_ranges() {
+        for (path, source, selector, first, last) in [
+            ("Cargo.toml", "[dependencies]\nserde = { workspace = true }\n", "dependencies.serde", 2, 2),
+            ("libs.versions.toml", "[libraries]\n'kotlin-test' = 'demo'\n", "libraries.kotlin-test", 2, 2),
+            ("pyproject.toml", "[tool.black]\nline-length = 100", "tool.black.line-length", 2, 2),
+            ("go.work", "go 1.22\nuse (\n ./api\n ./app\n)\n", "use", 2, 5),
+            ("go.mod", "module api\nreplace lib => ../lib", "lib", 2, 2),
+            ("pom.xml", "<project>\n<modules>\n<module>api</module>\n</modules>\n</project>", "modules", 2, 4),
+            ("Demo.csproj", "<Project>\n  <ProjectReference Include=\"Ü.csproj\"/>\n</Project>", "Ü.csproj", 2, 2),
+            ("Demo.sln", "Project(\"x\") = \"Library\", \"Lib.csproj\"\nEndProject", "Library", 1, 2),
+            ("setup.cfg", "[metadata]\nname = demo", "metadata.name", 2, 2),
+            ("gradle.properties", "org.gradle.parallel=true", "org.gradle.parallel", 1, 1),
+            ("requirements.txt", "requests>=2", "requests", 1, 1),
+            ("build.gradle", "plugins {\n id 'java'\n}\n", "plugins", 1, 3),
+            ("build.gradle.kts", "tasks.register(\"verify\") {\n println(\"}\")\n}", "verify", 1, 3),
+            ("settings.gradle.kts", "include(\":service\")", ":service", 1, 1),
+            ("Jenkinsfile", "pipeline {\n stage('Verify') {\n }\n}", "Verify", 2, 3),
+            ("main.tf", "resource \"test\" \"demo\" {\n value = 1\n}", "resource.test.demo", 1, 3),
+            ("build.zig.zon", ".{\n .name = .app,\n}", "name", 2, 2),
+            ("build.ninja", "build hello: compile hello.c", "hello", 1, 1),
+            ("meson.build", "executable('app', 'main.c')", "app", 1, 1),
+            ("BUILD.bazel", "cc_library(\n name = 'codec',\n)", "codec", 2, 2),
+            ("index.html", "<div id=\"main\">\n</div>", "main", 1, 2),
+            ("App.vue", "<template>\n</template>", "template", 1, 2),
+            ("App.svelte", "<script>\n</script>", "script", 1, 2),
+            ("style.scss", ".container {\n color: blue;\n}", ".container", 1, 3),
+        ] {
+            let got = symbols(path, source);
+            assert!(got.iter().any(|s| s.name.as_ref() == selector
+                && (s.start_line, s.end_line) == (first, last)), "{path} {selector}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn declarations_and_go_receivers_are_searchable_by_name() {
+        let go = symbols("app.go", "//go:build linux\npackage api\ntype Alias int\ntype Readable interface {\n Read()\n}\nfunc (q *Queue[T]) Read() {\n}\n");
+        for (kind, name, start, end) in [
+            (SymbolKind::Key, "go:build", 1, 1), (SymbolKind::Namespace, "api", 2, 2),
+            (SymbolKind::Interface, "Readable", 4, 6), (SymbolKind::Func, "Read", 5, 5),
+            (SymbolKind::Func, "Queue.Read", 7, 8),
+        ] {
+            assert!(go.iter().any(|s| s.kind == kind && s.name.as_ref() == name
+                && (s.start_line, s.end_line) == (start, end)), "{name}: {go:?}");
+        }
+        for (path, line, selector) in [
+            ("codec.cppm", "export module app.codec:reader;", "app.codec:reader"),
+            ("types.ixx", "export template<class T> struct Box {\n T value;\n};", "Box"),
+            ("math.rs", "pub fn r#type() {}", "type"),
+            ("worker.pyi", "def 计算(x: int) -> int: ...", "计算"),
+            ("Request.java", "public @interface Request {}", "Request"),
+            ("Token.java", "@Deprecated public record Token(String text) {}", "Token"),
+            ("schema.graphql", "type Query { user: User }", "Query"),
+            ("tool.groovy", "def greet() {}", "greet"),
+            ("script.fsx", "let rec run x = x", "run"),
+            ("app.dart", "void main() {}", "main"),
+            ("Gemfile", "gem 'rake'", "rake"),
+            ("Rakefile", "task :clean do", "clean"),
+            ("app.php", "public function submit() {}", "submit"),
+            ("script.lua", "local function call()", "call"),
+            ("service.scala", "case class User(id: Int)", "User"),
+            ("app.ex", "defmodule Api do", "Api"),
+            ("worker.erl", "-module(worker).", "worker"),
+            ("app.hs", "start :: IO ()", "start"),
+            ("core.ml", "let rec fib x =", "fib"),
+            ("plot.R", "chart <- function(x) {}", "chart"),
+            ("calc.jl", "function solve(x)", "solve"),
+            ("main.f90", "SUBROUTINE Compute()", "Compute"),
+            ("view.mm", "@implementation View", "View"),
+            ("token.sol", "contract Token {}", "Token"),
+            ("app.pl", "sub launch { }", "launch"),
+            ("core.clj", "(defn sum [a b] (+ a b))", "sum"),
+        ] {
+            let got = symbols(path, line);
+            assert!(got.iter().any(|s| s.name.as_ref() == selector), "{path}: {got:?}");
+        }
+    }
 
     #[test]
     fn extracts_symbols_across_multi_language_and_config_formats() {
@@ -322,14 +474,14 @@ mod tests {
 
         // Unified file_parser_kind & is_code_source_ext checks
         assert_ne!(
-            file_parser_kind(Path::new("CMakeLists.txt")),
-            file_parser_kind(Path::new("notes.txt"))
+            file_parser_kind(Path::new("CMakeLists.txt"), &[]),
+            file_parser_kind(Path::new("notes.txt"), &[])
         );
         assert_ne!(
-            file_parser_kind(Path::new("Makefile")),
-            file_parser_kind(Path::new("Dockerfile"))
+            file_parser_kind(Path::new("Makefile"), &[]),
+            file_parser_kind(Path::new("Dockerfile"), &[])
         );
-        assert_ne!(file_parser_kind(Path::new("notes.txt")), 0);
+        assert_eq!(file_parser_kind(Path::new("notes.txt"), &[]), FileKind::Unknown);
         assert!(is_code_source_ext(Path::new("src/main.rs")));
         assert!(is_code_source_ext(Path::new("OrderBook.hpp")));
         assert!(is_code_source_ext(Path::new("query.sql")));

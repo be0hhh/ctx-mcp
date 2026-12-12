@@ -241,6 +241,13 @@ fn invoke_mcp_tool(
         );
     }
 
+    if name == "ctx_inspect" && args.get("view").is_some() {
+        return match crate::project::inspect(args, repo_root) {
+            Ok((data, encoded)) => with_structured(tool_payload_owned(encoded, false), data),
+            Err(error) => tool_payload(&error, true),
+        };
+    }
+
     let cwd = workspace_cwd_str(repo_root);
     let explicit_root = repo_root.is_some();
     let mcp_session = session.unwrap_or_default().to_string();
@@ -550,12 +557,16 @@ fn with_structured(mut result: Json, data: Json) -> Json {
 }
 
 fn tool_payload(text: &str, is_error: bool) -> Json {
+    tool_payload_owned(text.to_owned(), is_error)
+}
+
+fn tool_payload_owned(text: String, is_error: bool) -> Json {
     Json::obj(vec![
         (
             "content",
             Json::Arr(vec![Json::obj(vec![
                 ("type", Json::Str("text".to_string())),
-                ("text", Json::Str(text.to_string())),
+                ("text", Json::Str(text)),
             ])]),
         ),
         ("isError", Json::Bool(is_error)),

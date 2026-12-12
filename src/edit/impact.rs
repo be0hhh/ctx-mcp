@@ -9,11 +9,13 @@ use crate::base::simd::{
     trigram_bloom128_ascii_lower, FastHashMap,
 };
 use crate::engine::symbols::{
-    has_qual_suffix, heading_ambiguity, is_markdown_heading, split_last_qual, symbol_matches_selector,
+    enclosing_owner, exact_config_path, has_qual_suffix, heading_ambiguity, is_config_path, is_markdown_heading,
+    split_last_qual, symbol_matches_selector,
 };
 use crate::engine::{is_safe_shorthand_candidate, DEFAULT_READ_MAX_BYTES};
-use crate::parser::{is_ident_char, SymbolKind, SymbolSpan};
+use crate::parser::{SymbolKind, SymbolSpan};
 use crate::rpc::BrokerService;
+use crate::store::paths::{has_excluded_parent, test_subject};
 use crate::store::{display_workspace_path, resolve_input_path, CachedFile, RamStore};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -126,11 +128,13 @@ pub fn op_impact_with_git(
         out.push_str(&head);
         if let TargetSlot::Resolved(i) = slot {
             let t = &resolved[i];
-            if t.sym_idx.is_some() {
+            if t.sym_idx.is_some() || !t.scan.related.is_empty() {
                 let lim = out.len().saturating_add(fair_share(extras_left, rem_targets)).min(budget);
                 let before = out.len();
-                append_callers(&mut out, &t.scan.callers, t.scan.total_callers, lim);
-                append_related(&mut out, &t.scan.related, include_tests, lim);
+                if t.sym_idx.is_some() {
+                    append_callers(&mut out, &t.scan.callers, t.scan.total_callers, lim);
+                }
+                append_related(&mut out, &t.scan.related, lim);
                 extras_left = extras_left.saturating_sub(out.len().saturating_sub(before));
             }
             rem_targets = rem_targets.saturating_sub(1); out.push('\n');
@@ -207,16 +211,8 @@ fn go_receiver_type(sig: &str) -> Option<&str> {
     let recv = sig.strip_prefix("func ")?.trim_start().strip_prefix('(')?.split_once(')')?.0.trim();
     let base = recv.split_once('[').map_or(recv, |(b, _)| b).trim();
     let ty = base.rsplit_once(char::is_whitespace).map_or(base, |(_, t)| t).trim_start_matches('*');
-    let ty = ty.rsplit_once('.').map_or(ty, |(_, t)| t);
-    let end = ty.bytes().position(|b| !is_ident_char(b)).unwrap_or(ty.len());
-    (end > 0).then_some(&ty[..end])
-}
-
-fn enclosing_owner<'a>(entry: &'a CachedFile, sym: &SymbolSpan) -> Option<&'a str> {
-    entry.symbols.iter().filter(|c| {
-        matches!(c.kind, SymbolKind::Impl | SymbolKind::Struct | SymbolKind::Class | SymbolKind::Trait | SymbolKind::Interface)
-            && c.start_line < sym.start_line && c.end_line >= sym.end_line
-    }).min_by_key(|c| c.end_line.saturating_sub(c.start_line)).map(|c| bare_identifier(&c.name))
+    let ty = bare_identifier(ty);
+    (!ty.is_empty()).then_some(ty)
 }
 
 fn match_symbol_idx(entry: &CachedFile, query: &str) -> Option<usize> {
@@ -227,25 +223,33 @@ fn match_symbol_idx(entry: &CachedFile, query: &str) -> Option<usize> {
     let q_pair = qual.0.map(|o| (bare_identifier(o), qual.1)).filter(|(o, m)| !o.is_empty() && !m.is_empty());
     let owner_matches = |s: &SymbolSpan, owner: &str, ci: bool| -> bool {
         let eq = |a: &str| if ci { a.eq_ignore_ascii_case(owner) } else { a == owner };
-        go_receiver_type(&s.signature).is_some_and(eq) || enclosing_owner(entry, s).is_some_and(eq)
+        go_receiver_type(&s.signature).is_some_and(eq)
+            || enclosing_owner(&entry.symbols, s).is_some_and(|c| eq(bare_identifier(&c.name)))
             || split_last_qual(&s.name).0.map(bare_identifier).is_some_and(eq)
     };
-    let (mut qual_exact, mut ci_hit, mut qual_ci) = (None, None, None);
+    let (mut direct, mut qual_exact, mut ci_hit, mut qual_ci) = (None, None, None, None);
     for (i, s) in entry.symbols.iter().enumerate() {
-        if &*s.name == query || has_qual_suffix(&s.name, query, false) { return Some(i); }
-        if let Some((owner, member)) = q_pair {
+        if exact_config_path(s, query) { return Some(i); }
+        if direct.is_some() { continue; }
+        if &*s.name == query || has_qual_suffix(&s.name, query, false) {
+            direct = Some(i);
+            continue;
+        }
+        if let Some((owner, member)) = q_pair.filter(|_| !is_config_path(s.kind)) {
             let sm = bare_identifier(&s.name);
             if qual_exact.is_none() && sm == member && owner_matches(s, owner, false) { qual_exact = Some(i); }
             else if qual_ci.is_none() && sm.eq_ignore_ascii_case(member) && owner_matches(s, owner, true) { qual_ci = Some(i); }
         }
         if ci_hit.is_none() && (s.name.eq_ignore_ascii_case(query) || has_qual_suffix(&s.name, query, true)) { ci_hit = Some(i); }
     }
-    qual_exact.or(ci_hit).or(qual_ci)
+    direct.or(qual_exact).or(ci_hit).or(qual_ci)
 }
+
+fn identifier_char(c: char) -> bool { c == '_' || c.is_alphanumeric() }
 
 fn bare_identifier(name: &str) -> &str {
     let tail = split_last_qual(name).1.trim();
-    &tail[..tail.bytes().position(|b| !is_ident_char(b)).unwrap_or(tail.len())]
+    &tail[..tail.find(|c| !identifier_char(c)).unwrap_or(tail.len())]
 }
 
 fn append_target_body(out: &mut String, entry: &CachedFile, sym: &SymbolSpan, git_badge: &str, max_lines: usize, limit: usize) {
@@ -263,11 +267,8 @@ fn append_target_body(out: &mut String, entry: &CachedFile, sym: &SymbolSpan, gi
 }
 
 fn append_local_context(out: &mut String, entry: &CachedFile, sym: &SymbolSpan, show_imports: bool, limit: usize) {
-    if out.len() >= limit { return; }
-    if let Some(p) = entry.symbols.iter().filter(|c| {
-        matches!(c.kind, SymbolKind::Struct | SymbolKind::Class | SymbolKind::Trait | SymbolKind::Impl | SymbolKind::Interface)
-            && c.start_line < sym.start_line && c.end_line >= sym.end_line
-    }).min_by_key(|c| c.end_line.saturating_sub(c.start_line)) {
+    if out.len() >= limit || is_config_path(sym.kind) { return; }
+    if let Some(p) = enclosing_owner(&entry.symbols, sym) {
         out.push_str("Enclosing:\n  "); push_hashed_line(out, p.start_line as usize, entry.line_slice(p.start_line));
     }
     if !show_imports { return; }
@@ -289,7 +290,26 @@ fn append_local_context(out: &mut String, entry: &CachedFile, sym: &SymbolSpan, 
 
 struct CallerHit { rel_path: String, scope: String, line: u32, snippet: String }
 #[derive(Default)]
-struct ImpactScan { callers: Vec<CallerHit>, total_callers: usize, related: Vec<String> }
+struct ImpactScan {
+    callers: Vec<CallerHit>,
+    total_callers: usize,
+    related: Vec<String>,
+    seen: FastHashMap<String, ()>,
+    test_scope: PathBuf,
+}
+
+impl ImpactScan {
+    fn needs_related(&self, rel: &str) -> bool {
+        self.related.len() < MAX_RELATED_FILES && !self.seen.contains_key(rel)
+    }
+
+    fn add_related(&mut self, rel: &str, tag: &str) {
+        if self.needs_related(rel) {
+            self.seen.insert(rel.to_owned(), ());
+            self.related.push(format!("{rel} [{tag}]"));
+        }
+    }
+}
 
 fn push_group(groups: &mut Vec<(String, Vec<usize>)>, needle: &str, k: usize) {
     if let Some((_, list)) = groups.iter_mut().find(|(n, _)| n == needle) { if !list.contains(&k) { list.push(k); } }
@@ -301,39 +321,78 @@ fn scan_workspace_impact_batch(
     caller_cap: usize, include_tests: bool, deadline: Instant,
 ) {
     let n = idxs.len();
-    let mut rel_seen: Vec<FastHashMap<String, ()>> = (0..n).map(|_| FastHashMap::default()).collect();
-    let (mut ident_groups, mut rel_groups, mut has_any_stem) = (Vec::with_capacity(n), Vec::with_capacity(n * 2), false);
+    let mut links = FastHashMap::<PathBuf, Vec<PathBuf>>::default();
+    let (mut ident_groups, mut rel_groups) = (Vec::with_capacity(n), Vec::with_capacity(n * 2));
     for (k, &ti) in idxs.iter().enumerate() {
         let t = &mut resolved[ti];
+        t.scan.seen.insert(t.entry.rel_path.to_string(), ());
         for extra in crate::base::ext::policy().extra_impact_paths(&t.entry.rel_path, ws_root) {
             if !extra.exists() || is_sensitive_path_with_ws(&extra, Some(ws_root), false) { continue; }
             let rel = display_workspace_path(&extra, Some(ws_root));
-            if rel.as_str() != &*t.entry.rel_path && rel_seen[k].insert(rel.clone(), ()).is_none() { t.scan.related.push(format!("{rel} [policy]")); }
+            t.scan.add_related(&rel, "policy");
+        }
+        if include_tests && Instant::now() < deadline {
+            t.scan.test_scope = ws_root.to_path_buf();
+            let paths = links.entry(t.canon.clone())
+                .or_insert_with(|| crate::project::related_paths(&t.canon, ws_root));
+            for path in paths.iter() {
+                let Ok(relative) = path.strip_prefix(ws_root) else { continue; };
+                if has_excluded_parent(relative) { continue; }
+                let rel = display_workspace_path(path, Some(ws_root));
+                let tag = if path.file_name().and_then(|s| s.to_str()).is_some_and(is_manifest_file) {
+                    if let Some(dir) = path.parent() {
+                        if t.canon.starts_with(dir) && dir.starts_with(&t.scan.test_scope) {
+                            t.scan.test_scope = dir.to_path_buf();
+                        }
+                    }
+                    "manifest"
+                } else if test_subject(&rel).is_some() { "test" } else { "source" };
+                t.scan.add_related(&rel, tag);
+            }
         }
         if t.ident.len() >= 2 { push_group(&mut ident_groups, &t.ident, k); push_group(&mut rel_groups, &t.ident, k); }
-        if t.stem.len() >= 3 && !is_generic_stem(&t.stem) { has_any_stem = true; if t.stem != t.ident { push_group(&mut rel_groups, &t.stem, k); } }
+        if t.stem.len() >= 3 && !is_generic_stem(&t.stem) && t.stem != t.ident { push_group(&mut rel_groups, &t.stem, k); }
     }
     let has_any_ident = !ident_groups.is_empty();
-    if !has_any_ident && !(include_tests && has_any_stem) { return; }
+    if !has_any_ident && !include_tests { return; }
     let ws_idx = svc.store.workspace_index(ws_root);
     for it in ws_idx.entries.iter() {
         if Instant::now() >= deadline { break; }
         let (rel, fname) = (ws_idx.rel_str(it), ws_idx.file_name(it));
-        let (is_test, is_manifest) = (is_test_path(rel), is_manifest_file(fname));
-        let non_code = fname.eq_ignore_ascii_case("CMakeLists.txt") || fname.eq_ignore_ascii_case("Cargo.toml");
-        if (!has_any_ident && !(include_tests && (is_test || is_manifest) && has_any_stem)) || (!include_tests && (is_test || non_code)) { continue; }
-        let need_rel = include_tests && (is_test || is_manifest) && (0..n).any(|k| resolved[idxs[k]].scan.related.len() < MAX_RELATED_FILES && !rel_seen[k].contains_key(rel));
-        if (!has_any_ident || non_code) && !need_rel { continue; }
+        let is_manifest = is_manifest_file(fname);
+        let non_code = is_manifest && !crate::parser::is_code_source_ext(Path::new(fname));
+        let subject = test_subject(rel);
+        let is_test = subject.is_some();
+        let scan_callers = has_any_ident && !is_test && !non_code;
+        let scan_related = include_tests && (is_test || (is_manifest && !rel_groups.is_empty()))
+            && idxs.iter().any(|&i| resolved[i].scan.needs_related(rel));
+        if !scan_callers && !scan_related { continue; }
         let abs = ws_idx.abs_path(it);
         if is_sensitive_path_with_ws(&abs, Some(ws_root), false) { continue; }
+        // A conventional sibling test may exercise only public entry points.
+        // Keep filename-only matches within the nearest owning project.
+        if let Some(subject) = subject {
+            for &i in idxs {
+                let t = &mut resolved[i];
+                if subject.eq_ignore_ascii_case(&t.stem)
+                    && (abs.parent() == t.canon.parent()
+                        || (!is_generic_stem(&t.stem) && abs.starts_with(&t.scan.test_scope)))
+                    && abs.is_file()
+                {
+                    t.scan.add_related(rel, "test");
+                }
+            }
+            if rel_groups.is_empty() || !idxs.iter().any(|&i| resolved[i].scan.needs_related(rel)) {
+                continue;
+            }
+        }
         let Ok(fe) = svc.store.get_full_entry(&abs, Some(ws_root)) else { continue; };
         let Some(text) = fe.content() else { continue; };
         let fe_offsets = fe.line_offsets();
         let fe_bloom = fe.content_bloom();
-        if has_any_ident && !non_code {
+        if scan_callers {
             let mut cleaned: Option<Arc<str>> = None;
             for (ident, group) in &ident_groups {
-                if is_test && !group.iter().any(|&k| include_tests && resolved[idxs[k]].scan.related.len() < MAX_RELATED_FILES && !rel_seen[k].contains_key(rel)) { continue; }
                 if ident.len() >= 3 && ident.is_ascii() && fe_bloom != [0, 0] {
                     if !bloom128_may_contain(fe_bloom, trigram_bloom128_ascii_lower(ident.as_bytes())) { continue; }
                 }
@@ -346,40 +405,28 @@ fn scan_workspace_impact_batch(
                 let cbuf: &str = cbuf_arc.as_ref();
                 for ln in raw_lines {
                     if !contains_ident_word(line_slice_at(cbuf, fe_offsets, ln), ident, true) { continue; }
-                    if is_test {
-                        let mut all_done = true;
-                        for &k in group {
-                            let t = &mut resolved[idxs[k]];
-                            if !include_tests || t.scan.related.len() >= MAX_RELATED_FILES || rel_seen[k].contains_key(rel) { continue; }
-                            if t.sym_idx.is_some_and(|si| { let s = &t.entry.symbols[si]; abs.as_path() == t.canon.as_path() && ln >= s.start_line && ln <= s.end_line }) { all_done = false; continue; }
-                            if rel_seen[k].insert(rel.to_string(), ()).is_none() { t.scan.related.push(format!("{rel} [test]")); }
-                        }
-                        if all_done { break; }
-                    } else {
-                        let (mut sc, mut sn) = (None, None);
-                        for &k in group {
-                            let t = &mut resolved[idxs[k]];
-                            if t.sym_idx.is_some_and(|si| { let s = &t.entry.symbols[si]; abs.as_path() == t.canon.as_path() && ln >= s.start_line && ln <= s.end_line }) { continue; }
-                            t.scan.total_callers += 1;
-                            if t.scan.callers.len() < caller_cap {
-                                let scope = sc.get_or_insert_with(|| enclosing_scope(&fe, ln as usize).map(|s| s.name.trim_start_matches("::").to_string()).unwrap_or_default());
-                                let snippet = sn.get_or_insert_with(|| fe.line_slice(ln).trim().chars().take(140).collect::<String>());
-                                t.scan.callers.push(CallerHit { rel_path: fe.rel_path.to_string(), scope: scope.clone(), line: ln, snippet: snippet.clone() });
-                            }
+                    let (mut sc, mut sn) = (None, None);
+                    for &k in group {
+                        let t = &mut resolved[idxs[k]];
+                        if t.sym_idx.is_some_and(|si| { let s = &t.entry.symbols[si]; abs.as_path() == t.canon.as_path() && ln >= s.start_line && ln <= s.end_line }) { continue; }
+                        t.scan.total_callers += 1;
+                        if t.scan.callers.len() < caller_cap {
+                            let scope = sc.get_or_insert_with(|| enclosing_scope(&fe, ln as usize).map(|s| s.name.trim_start_matches("::").to_string()).unwrap_or_default());
+                            let snippet = sn.get_or_insert_with(|| fe.line_slice(ln).trim().chars().take(140).collect::<String>());
+                            t.scan.callers.push(CallerHit { rel_path: fe.rel_path.to_string(), scope: scope.clone(), line: ln, snippet: snippet.clone() });
                         }
                     }
                 }
             }
         }
-        if include_tests && (is_test || is_manifest) {
+        if scan_related {
             let tag = if is_manifest { "manifest" } else { "test" };
             for (needle, group) in &rel_groups {
-                if !group.iter().any(|&k| resolved[idxs[k]].scan.related.len() < MAX_RELATED_FILES && !rel_seen[k].contains_key(rel)) { continue; }
-                let hits = search_lines_literals(text, fe_offsets, &[needle.as_str()], !is_manifest, 4);
+                if !group.iter().any(|&k| resolved[idxs[k]].scan.needs_related(rel)) { continue; }
+                let hits = search_lines_literals(text, fe_offsets, &[needle.as_str()], !is_manifest, if is_test { 64 } else { 4 });
                 if hits.iter().any(|&ln| contains_ident_word(fe.line_slice(ln), needle, !is_manifest)) {
                     for &k in group {
-                        let t = &mut resolved[idxs[k]];
-                        if t.scan.related.len() < MAX_RELATED_FILES && rel_seen[k].insert(rel.to_string(), ()).is_none() { t.scan.related.push(format!("{rel} [{tag}]")); }
+                        resolved[idxs[k]].scan.add_related(rel, tag);
                     }
                 }
             }
@@ -449,26 +496,31 @@ fn append_callers(out: &mut String, callers: &[CallerHit], total: usize, limit: 
     }
 }
 
-fn append_related(out: &mut String, related: &[String], include_tests: bool, limit: usize) {
+fn append_related(out: &mut String, related: &[String], limit: usize) {
     if related.is_empty() || out.len() >= limit { return; }
-    out.push_str(if include_tests { "Related tests & manifests (" } else { "Related (" });
+    out.push_str("Related files (");
     push_usize(out, related.len()); out.push_str("):\n");
     for item in related { if out.len() + item.len() + 4 > limit { break; } out.push_str("  "); out.push_str(item); out.push('\n'); }
 }
 
 fn contains_ident_word(line: &str, needle: &str, case_sensitive: bool) -> bool {
-    let (hay, ndl) = (line.as_bytes(), needle.as_bytes());
-    if ndl.is_empty() || ndl.len() > hay.len() { return false; }
-    for i in 0..=(hay.len() - ndl.len()) {
-        let eq = if case_sensitive { &hay[i..i + ndl.len()] == ndl } else { hay[i..i + ndl.len()].eq_ignore_ascii_case(ndl) };
-        if eq && (i == 0 || !is_ident_char(hay[i - 1])) && (i + ndl.len() == hay.len() || !is_ident_char(hay[i + ndl.len()])) { return true; }
+    if needle.is_empty() || needle.len() > line.len() { return false; }
+    for (start, _) in line.char_indices() {
+        let end = start + needle.len();
+        if end > line.len() { break; }
+        let Some(candidate) = line.get(start..end) else { continue; };
+        let matches = if case_sensitive { candidate == needle } else { candidate.eq_ignore_ascii_case(needle) };
+        if matches && !line[..start].chars().next_back().is_some_and(identifier_char)
+            && !line[end..].chars().next().is_some_and(identifier_char)
+        {
+            return true;
+        }
     }
     false
 }
 
-fn is_test_path(rel: &str) -> bool { rel.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"test")) }
-fn is_manifest_file(name: &str) -> bool { name.eq_ignore_ascii_case("CMakeLists.txt") || name.eq_ignore_ascii_case("Cargo.toml") || name.eq_ignore_ascii_case("mod.rs") }
-fn is_generic_stem(stem: &str) -> bool { matches!(stem.to_ascii_lowercase().as_str(), "mod" | "lib" | "main" | "index" | "types" | "config" | "util" | "utils" | "common") }
+fn is_manifest_file(name: &str) -> bool { name.eq_ignore_ascii_case("mod.rs") || crate::project::is_manifest(name) }
+fn is_generic_stem(stem: &str) -> bool { matches!(stem.to_ascii_lowercase().as_str(), "mod" | "lib" | "main" | "index" | "types" | "config" | "util" | "utils" | "common" | "build" | "settings" | "package") }
 
 #[cfg(test)]
 mod tests {
@@ -476,6 +528,67 @@ mod tests {
     use crate::base::simd::line_hash3;
     use crate::edit::hashline::hash3_str;
     use std::fs;
+
+    #[test]
+    fn impact_matches_unicode_calls_at_identifier_boundaries() {
+        let ws = std::env::temp_dir().join(format!(
+            "ctx-impact-utf8-{}-{}", std::process::id(), crate::store::now_ms_u64()
+        ));
+        fs::create_dir(&ws).unwrap();
+        fs::write(ws.join("math.py"), "def 计算():\n    return 1\n").unwrap();
+        fs::write(ws.join("client.py"), "def run():\n    计算()\n    计算总数()\n    重计算()\n").unwrap();
+        let svc = BrokerService::new_ephemeral_inproc(ws.join("snapshot"));
+        svc.allowlist.register_hint(&ws, true).unwrap();
+        let out = op_impact_with_git(&svc, &["math.py#计算".into()], 10, false, 4096, Some(&ws), false).unwrap();
+        assert!(out.contains("Callers (1)") && out.contains("client.py") && out.contains("2: 计算()"), "{out}");
+        assert!(!out.contains("计算总数") && !out.contains("重计算"), "{out}");
+        assert_eq!(bare_identifier("пример.внешняя()"), "внешняя");
+        fs::remove_dir_all(&ws).unwrap();
+    }
+
+    #[test]
+    fn impact_keeps_project_links_and_filename_tests_for_whole_files() {
+        let ws = std::env::temp_dir().join(format!(
+            "ctx-impact-project-{}-{}", std::process::id(), crate::store::now_ms_u64()
+        ));
+        for (rel, body) in [
+            ("service/go.mod", "module example.org/service\n"),
+            ("service/cache.go", "package service\nfunc LoadValue() int { return 1 }\n"),
+            ("service/cache_test.go", "package service\n"),
+            ("service/latest.go", "package service\nfunc Run() int { return LoadValue() }\n"),
+            ("other/cache_test.go", "package other\n"),
+            ("web/package.json", "{}\n"),
+            ("web/src/account.ts", "export const id = 0;\n"),
+            ("web/tests/account.spec.ts", "export {};\n"),
+            ("web/build/account.spec.ts", "export {};\n"),
+            ("scripts/build.sh", "source './shared lib.sh'\n"),
+            ("scripts/shared lib.sh", "prepare() { :; }\n"),
+        ] {
+            let path = ws.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        let svc = BrokerService::new_ephemeral_inproc(ws.join("snapshot"));
+        svc.allowlist.register_hint(&ws, true).unwrap();
+        let impact = |target: &str, tests| {
+            op_impact_with_git(&svc, &[target.into()], 10, tests, 8192, Some(&ws), false).unwrap()
+        };
+        for target in ["service/cache.go", "service/cache.go#LoadValue"] {
+            let out = impact(target, true);
+            assert_eq!(out.matches("service/go.mod [manifest]").count(), 1, "{out}");
+            assert!(out.contains("service/cache_test.go [test]"), "{out}");
+            assert!(!out.contains("other/cache_test.go"), "{out}");
+            let without = impact(target, false);
+            assert!(!without.contains("service/go.mod") && !without.contains("cache_test.go"), "{without}");
+        }
+        assert!(impact("service/cache.go#LoadValue", false).contains("service/latest.go"));
+        let web = impact("web/src/account.ts", true);
+        assert!(web.contains("web/package.json [manifest]") && web.contains("web/tests/account.spec.ts [test]"), "{web}");
+        assert!(!web.contains("web/build/"), "{web}");
+        let script = impact("scripts/build.sh", true);
+        assert!(script.contains("scripts/shared lib.sh [source]"), "{script}");
+        fs::remove_dir_all(&ws).unwrap();
+    }
 
     #[test]
     fn impact_resolves_utf8_headings_and_rejects_ambiguous_sections() {

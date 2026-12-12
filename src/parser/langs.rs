@@ -1,5 +1,5 @@
 //! Structural outline parsers for Python, Rust, Go, TypeScript/JS, Java, C#,
-//! Kotlin, Swift, Zig, Proto, and Shell.
+//! Kotlin, Swift, Zig, Proto, and GraphQL.
 
 use super::clean::{build_cleaned_code_buffer, build_cleaned_code_buffer_for_ext};
 use super::{compact_ws, is_ident_char, SymbolKind, SymbolSpan};
@@ -49,12 +49,12 @@ pub(super) fn parse_python(text: &str, line_offsets: &[u32]) -> Vec<SymbolSpan> 
             };
 
             if let Some(k) = kind {
-                let name_len = rest.bytes().take_while(|&b| is_ident_char(b)).count();
-                if name_len > 0 {
+                let name = leading_ident(rest);
+                if !name.is_empty() {
                     let sym_idx = symbols.len() as u32;
                     symbols.push(SymbolSpan {
                         kind: k,
-                        name: rest[..name_len].into(),
+                        name: name.into(),
                         signature: compact_ws(raw_trim, 110),
                         start_line: line_no,
                         end_line: line_no,
@@ -82,7 +82,7 @@ pub(super) fn parse_python(text: &str, line_offsets: &[u32]) -> Vec<SymbolSpan> 
 }
 
 fn leading_ident(s: &str) -> &str {
-    let n = s.bytes().take_while(|&b| is_ident_char(b)).count();
+    let n = s.find(|c: char| c != '_' && !c.is_alphanumeric()).unwrap_or(s.len());
     &s[..n]
 }
 
@@ -117,14 +117,10 @@ fn parse_rust_impl_target(rest: &str) -> &str {
     raw.rsplit("::").next().unwrap_or(raw)
 }
 
-fn parse_go_func_name(rest: &str) -> &str {
-    let mut s = rest.trim_start();
-    if s.starts_with('(') {
-        if let Some(close) = s.find(')') {
-            s = s[close + 1..].trim_start();
-        }
-    }
-    leading_ident(s)
+fn go_receiver(rest: &str) -> Option<(&str, &str)> {
+    let (receiver, method) = rest.trim_start().strip_prefix('(')?.split_once(')')?;
+    let base = receiver.split('[').next()?.split_whitespace().last()?.trim_start_matches('*');
+    Some((base, method.trim_start()))
 }
 
 fn parse_ts_const_fn(trimmed: &str) -> Option<&str> {
@@ -268,13 +264,42 @@ pub(super) fn parse_brace_lang(text: &str, line_offsets: &[u32], ext: &str) -> V
         ("enum ", SymbolKind::Enum),
         ("rpc ", SymbolKind::Fn),
     ];
+    const GRAPHQL_KW: &[(&str, SymbolKind)] = &[
+        ("type ", SymbolKind::Type),
+        ("extend type ", SymbolKind::Impl),
+        ("interface ", SymbolKind::Interface),
+        ("input ", SymbolKind::Struct),
+        ("enum ", SymbolKind::Enum),
+        ("scalar ", SymbolKind::Type),
+        ("union ", SymbolKind::Type),
+        ("query ", SymbolKind::Fn),
+        ("mutation ", SymbolKind::Fn),
+        ("subscription ", SymbolKind::Fn),
+        ("fragment ", SymbolKind::Def),
+    ];
 
     for line_no in 1..=total_lines {
         let clean = line_slice_at(&cleaned, line_offsets, line_no);
         let trimmed = clean.trim();
+        let raw_line = line_slice_at(text, line_offsets, line_no);
+        if stack.is_empty() && matches!(ext, "go" | "kt" | "proto") {
+            let package = trimmed.strip_prefix("package ")
+                .and_then(|s| s.trim_start().split_whitespace().next())
+                .map(|name| (SymbolKind::Namespace, name.trim_end_matches(';')));
+            let marker = raw_line.trim_start();
+            let build_tag = ext == "go" && (marker.starts_with("//go:build ") || marker.starts_with("// +build "));
+            if let Some((kind, name)) = package.or_else(|| build_tag.then_some((SymbolKind::Key, "go:build"))) {
+                symbols.push(SymbolSpan {
+                    kind, name: name.into(), signature: compact_ws(raw_line, 110),
+                    start_line: line_no, end_line: line_no,
+                });
+                continue;
+            }
+        }
 
-        if stack.len() <= 1 && pending_sym.is_none() && !trimmed.is_empty() {
+        if stack.len() <= 1 && !trimmed.is_empty() {
             let mut matched: Option<(SymbolKind, &str)> = None;
+            let mut owner = None;
             if ext == "rs" {
                 if let Some(rest) = trimmed
                     .strip_prefix("unsafe impl")
@@ -293,7 +318,7 @@ pub(super) fn parse_brace_lang(text: &str, line_offsets: &[u32], ext: &str) -> V
                 if matched.is_none() {
                     for &(kw, kind) in RS_KW {
                         if let Some(rest) = trimmed.strip_prefix(kw) {
-                            let name = leading_ident(rest.trim_start());
+                            let name = leading_ident(rest.trim_start().trim_start_matches("r#"));
                             if !name.is_empty() {
                                 matched = Some((kind, name));
                                 break;
@@ -303,14 +328,33 @@ pub(super) fn parse_brace_lang(text: &str, line_offsets: &[u32], ext: &str) -> V
                 }
             } else if ext == "go" {
                 if let Some(rest) = trimmed.strip_prefix("func ") {
-                    let name = parse_go_func_name(rest);
+                    let method = if let Some((receiver, tail)) = go_receiver(rest) {
+                        owner = Some(receiver);
+                        tail
+                    } else { rest.trim_start() };
+                    let name = leading_ident(method);
                     if !name.is_empty() {
                         matched = Some((SymbolKind::Func, name));
                     }
                 } else if let Some(rest) = trimmed.strip_prefix("type ") {
                     let name = leading_ident(rest.trim_start());
                     if !name.is_empty() {
-                        matched = Some((SymbolKind::Type, name));
+                        let body = rest.trim_start()[name.len()..].trim_start();
+                        let kind = if body.starts_with("interface") {
+                            SymbolKind::Interface
+                        } else if body.starts_with("struct") {
+                            SymbolKind::Struct
+                        } else {
+                            SymbolKind::Type
+                        };
+                        matched = Some((kind, name));
+                    }
+                } else if stack.last().copied().flatten().is_some_and(|index|
+                    symbols[index as usize].kind == SymbolKind::Interface)
+                {
+                    let name = leading_ident(trimmed);
+                    if !name.is_empty() && trimmed[name.len()..].trim_start().starts_with('(') {
+                        matched = Some((SymbolKind::Func, name));
                     }
                 }
             } else {
@@ -319,6 +363,7 @@ pub(super) fn parse_brace_lang(text: &str, line_offsets: &[u32], ext: &str) -> V
                     "swift" => SWIFT_KW,
                     "zig" => ZIG_KW,
                     "proto" => PROTO_KW,
+                    "graphql" => GRAPHQL_KW,
                     _ => TS_KW,
                 };
                 for &(kw, kind) in keywords {
@@ -341,15 +386,17 @@ pub(super) fn parse_brace_lang(text: &str, line_offsets: &[u32], ext: &str) -> V
 
             if let Some((kind, name)) = matched {
                 let s_idx = symbols.len() as u32;
-                let raw_line = line_slice_at(text, line_offsets, line_no);
+                let name = owner.map_or_else(|| Box::<str>::from(name), |ty|
+                    format!("{ty}.{name}").into_boxed_str());
                 symbols.push(SymbolSpan {
                     kind,
-                    name: name.into(),
+                    name,
                     signature: compact_ws(raw_line, 110),
                     start_line: line_no,
                     end_line: line_no,
                 });
-                pending_sym = Some(s_idx);
+                // Go requires an opening brace on the declaration line.
+                pending_sym = (ext != "go" || trimmed.contains('{')).then_some(s_idx);
             }
         }
 
@@ -377,6 +424,23 @@ fn strip_java_cs_modifiers(mut s: &str) -> &str {
     ];
     loop {
         s = s.trim_start();
+        // An annotation may share a line with a type or method declaration.
+        // Strings and comments have already been masked, so nested annotation
+        // arguments can be skipped without matching quoted parentheses.
+        if s.starts_with('@') && !s.starts_with("@interface ") {
+            let Some(end) = s.find(|c: char| c == '(' || c.is_whitespace()) else { return "" };
+            s = s[end..].trim_start();
+            if s.starts_with('(') {
+                let mut depth = 0usize;
+                let Some(close) = s.bytes().position(|b| {
+                    if b == b'(' { depth += 1; }
+                    if b == b')' { depth = depth.saturating_sub(1); }
+                    depth == 0
+                }) else { return "" };
+                s = &s[close + 1..];
+            }
+            continue;
+        }
         let mut stripped = false;
         for &m in MODS {
             if let Some(rest) = s.strip_prefix(m) {
@@ -469,23 +533,18 @@ pub(super) fn parse_java_cs(text: &str, line_offsets: &[u32], is_cs: bool) -> Ve
         if non_ns_depth <= 1
             && pending_sym.is_none()
             && !trimmed.is_empty()
-            && (!trimmed.starts_with('@') || trimmed.starts_with("@interface "))
             && !trimmed.starts_with('[')
             && !trimmed.starts_with("import ")
-            && !trimmed.starts_with("package ")
             && !trimmed.starts_with("using ")
         {
             let body = strip_java_cs_modifiers(trimmed);
             let mut found: Option<(SymbolKind, &str, bool)> = None;
-            if is_cs {
-                if let Some(rest) = body.strip_prefix("namespace ") {
-                    let nlen = rest
-                        .bytes()
-                        .take_while(|&b| is_ident_char(b) || b == b'.')
-                        .count();
-                    if nlen > 0 {
-                        found = Some((SymbolKind::Namespace, &rest[..nlen], true));
-                    }
+            if let Some(rest) = body.strip_prefix(if is_cs { "namespace " } else { "package " }) {
+                let rest = rest.trim_start();
+                let nlen = rest.find(|c: char| !c.is_alphanumeric() && !"_.".contains(c))
+                    .unwrap_or(rest.len());
+                if nlen > 0 {
+                    found = Some((SymbolKind::Namespace, &rest[..nlen], true));
                 }
             }
             if found.is_none() {
@@ -556,59 +615,6 @@ pub(super) fn parse_java_cs(text: &str, line_offsets: &[u32], is_cs: bool) -> Ve
                 pending_sym = None;
             } else if b == b';' && non_ns_depth <= 1 {
                 pending_sym = None;
-            }
-        }
-    }
-    symbols
-}
-
-pub(super) fn parse_shell(text: &str, line_offsets: &[u32]) -> Vec<SymbolSpan> {
-    let total_lines = line_offsets.len() as u32;
-    let mut symbols: Vec<SymbolSpan> = Vec::new();
-    let mut depth: i32 = 0;
-    let mut open_fn: Option<u32> = None;
-
-    for line_no in 1..=total_lines {
-        let line = line_slice_at(text, line_offsets, line_no);
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if depth == 0 && open_fn.is_none() {
-            let name_opt = if let Some(rest) = trimmed.strip_prefix("function ") {
-                let n = leading_ident(rest.trim_start());
-                (!n.is_empty()).then_some(n)
-            } else if let Some(pos) = trimmed.find("()") {
-                let n = trimmed[..pos].trim();
-                (!n.is_empty() && n.bytes().all(is_ident_char)).then_some(n)
-            } else {
-                None
-            };
-            if let Some(name) = name_opt {
-                let s_idx = symbols.len() as u32;
-                symbols.push(SymbolSpan {
-                    kind: SymbolKind::Function,
-                    name: name.into(),
-                    signature: compact_ws(trimmed, 100),
-                    start_line: line_no,
-                    end_line: line_no,
-                });
-                open_fn = Some(s_idx);
-            }
-        }
-        for b in trimmed.bytes() {
-            if b == b'#' {
-                break;
-            }
-            if b == b'{' {
-                depth += 1;
-            } else if b == b'}' {
-                depth = (depth - 1).max(0);
-                if depth == 0 {
-                    if let Some(s_idx) = open_fn.take() {
-                        symbols[s_idx as usize].end_line = line_no;
-                    }
-                }
             }
         }
     }

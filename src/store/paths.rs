@@ -12,22 +12,49 @@ use std::sync::{OnceLock, RwLock};
 const SHARED_REPO_KEY_CACHE_MAX: usize = 256;
 static SHARED_REPO_KEY_CACHE: OnceLock<RwLock<FastHashMap<PathBuf, String>>> = OnceLock::new();
 
-/// Single canonical directory exclusion filter shared across workspace indexing, inspection,
-/// and search traversal.
+/// Directory basenames shared by the walkers and the rg/Git glob adapters.
+/// Only a trailing '*' is supported. A blanket 'build*' also hides Gradle's
+/// buildSrc, build-logic and other source directories.
+pub(crate) const EXCLUDED_DIRS: &[&str] = &[
+    ".git", "node_modules", "target", "__pycache__", ".venv", "venv", ".cache", ".serena",
+    "dist", ".next", "build", "build-debug", "build-release", "build-asan", "cmake-build-*",
+    "CMakeFiles", ".gradle", ".build", ".dart_tool", "zig-cache", ".zig-cache", "zig-out",
+    "bazel-bin", "bazel-out", "bazel-testlogs", "obj",
+];
+
 pub fn should_skip_dir(name: &str) -> bool {
-    matches!(
-        name,
-        ".git"
-            | "node_modules"
-            | "target"
-            | "__pycache__"
-            | ".venv"
-            | "venv"
-            | ".cache"
-            | ".serena"
-            | "dist"
-            | ".next"
-    ) || name.starts_with("build")
+    EXCLUDED_DIRS.iter().any(|&pattern| match pattern.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => name == pattern,
+    })
+}
+
+/// Apply directory exclusions only to ancestors of a workspace-relative file.
+pub(crate) fn has_excluded_parent(rel: &Path) -> bool {
+    rel.iter().rev().skip(1).any(|part| part.to_str().is_some_and(should_skip_dir))
+}
+
+/// Return the likely source stem of a conventional test file. Both project
+/// discovery and impact use workspace-relative names with forward slashes.
+pub(crate) fn test_subject(rel: &str) -> Option<&str> {
+    let path = Path::new(rel);
+    let stem = path.file_stem()?.to_str()?;
+    for suffix in ["_test", "_tests", ".test", ".tests", "-test", "_spec", ".spec", "-spec",
+                   "Test", "Tests", "Spec", "Specs"] {
+        if let Some(name) = stem.strip_suffix(suffix) { return Some(name); }
+    }
+    for prefix in ["test_", "test-", "spec_"] {
+        if let Some(name) = stem.strip_prefix(prefix) { return Some(name); }
+    }
+    if let Some(name) = stem.strip_prefix("Test").filter(|s| s.starts_with(char::is_uppercase)) {
+        return Some(name);
+    }
+    let in_tests = rel.split('/').any(|part| {
+        ["test", "tests", "__tests__", "spec", "specs", "androidTest"]
+            .iter().any(|name| part.eq_ignore_ascii_case(name))
+    });
+    (in_tests || matches!(stem, "test" | "tests" | "spec")
+        || path.extension().is_some_and(|s| s == "bats")).then_some(stem)
 }
 
 pub fn default_snapshot_path() -> PathBuf {
@@ -406,6 +433,20 @@ pub fn is_multimodal_or_binary_ext(path: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::base::security::generate_csprng_token;
+
+    #[test]
+    fn test_names_distinguish_sibling_specs_from_ordinary_sources() {
+        for (path, expected) in [
+            ("cache_test.go", "cache"), ("test_cache.py", "cache"), ("api/cache.spec.ts", "cache"),
+            ("store/CacheTests.cs", "Cache"), ("src/test/java/TestCache.java", "Cache"),
+            ("__tests__/cache.js", "cache"), ("spec/cache_spec.rb", "cache"),
+        ] {
+            assert_eq!(test_subject(path), Some(expected), "{path}");
+        }
+        for path in ["src/latest.ts", "contest/api.rs", "src/Testimony.cs", "src/specimen.java"] {
+            assert_eq!(test_subject(path), None, "{path}");
+        }
+    }
 
     #[test]
     fn shared_repo_key_unifies_verified_worktree_and_rejects_forged_git_file() {

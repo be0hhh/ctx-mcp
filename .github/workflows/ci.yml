@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
@@ -17,6 +20,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Verify bare rustc single-command build (-D warnings)
         shell: bash
@@ -28,10 +33,15 @@ jobs:
           rustc --edition 2021 -D warnings -O src/main.rs -o "$OUT"
           "./$OUT" mcp --protocol-check
           rm -f "$OUT"
-      - name: Build release binaries & run Cargo unit tests
+      - name: Build release binaries and run Cargo unit tests offline
+        shell: bash
         run: |
-          cargo build --release --bins --locked || cargo build --release --bins
-          cargo test --release --locked || cargo test --release
+          cargo generate-lockfile --offline
+          cargo build --release --bins --offline --locked
+          cargo test --release --offline --locked
+      - name: Verify the build CLI and passive MCP contract
+        if: runner.os == 'Linux'
+        run: python3 -B tests/build_contract.py --ctx target/release/ctx
       - name: Verify MCP protocol, benchmarks & isolated setup/uninstall
         shell: bash
         run: |
@@ -84,3 +94,137 @@ jobs:
           test -n "$tag"
           test "$("$bin" --version)" = "ctx $tag (upstream)"
           "$bin" mcp --protocol-check
+      - name: Check out v2.6.0 for an isolated comparison
+        if: runner.os == 'Linux'
+        uses: actions/checkout@v4
+        with:
+          ref: 203efe103b1a0940e70f898ffd357f83b37a3aa5
+          path: target/v260
+          persist-credentials: false
+      - name: Compare mixed workloads using the same harness on both versions
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cp benchmarks/ctx_bench/{main,mixed}.rs target/v260/benchmarks/ctx_bench/
+          cargo generate-lockfile --offline --manifest-path target/v260/Cargo.toml
+          cargo build --release --bins --offline --locked --manifest-path target/v260/Cargo.toml
+          target/release/ctx-bench mixed --ctx-bin target/release/ctx \
+            --baseline-bin target/v260/target/release/ctx --json | tee "$RUNNER_TEMP/ctx-mixed.json"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: ctx-mixed
+          path: ${{ runner.temp }}/ctx-mixed.json
+          if-no-files-found: error
+
+  toolchains:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: extras
+            os: ubuntu-24.04
+          - suite: native
+            os: ubuntu-24.04
+          - suite: arm64
+            os: ubuntu-24.04-arm
+          - suite: managed
+            os: ubuntu-24.04
+          - suite: web
+            os: ubuntu-24.04
+          - suite: apple
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the CLI offline
+        run: |
+          cargo generate-lockfile --offline
+          cargo build --release --bin ctx --offline --locked
+      - uses: actions/setup-python@v5
+        if: matrix.suite == 'native' || matrix.suite == 'web' || matrix.suite == 'extras'
+        with:
+          python-version: '3.12'
+      - name: Prepare native compilers, assemblers and shells
+        if: matrix.suite == 'native'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential binutils clang llvm nasm cmake ninja-build meson zsh fish ksh shellcheck
+          python3 -m pip install pytest
+      - name: Prepare AArch64 assemblers and disassemblers
+        if: matrix.suite == 'arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils clang llvm
+      - uses: actions/setup-go@v5
+        if: matrix.suite == 'managed'
+        with:
+          go-version: '1.24.x'
+          cache: false
+      - uses: actions/setup-java@v4
+        if: matrix.suite == 'managed'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        if: matrix.suite == 'managed'
+        with:
+          gradle-version: '8.14.3'
+          cache-disabled: true
+      - uses: actions/setup-dotnet@v4
+        if: matrix.suite == 'managed'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Prepare Gradle on a trusted SDK path and check Maven and Kotlin
+        if: matrix.suite == 'managed'
+        run: |
+          gradle=$(realpath "$(command -v gradle)")
+          if [[ "$gradle" != "$RUNNER_TOOL_CACHE/"* ]]; then
+            # setup-gradle can unpack into the runner's temporary directory.
+            cp -a "${gradle%/bin/gradle}" "$RUNNER_TOOL_CACHE/ctx-gradle"
+            echo "$RUNNER_TOOL_CACHE/ctx-gradle/bin" >> "$GITHUB_PATH"
+          fi
+          mvn --version
+          kotlinc -version
+      - uses: actions/setup-node@v4
+        if: matrix.suite == 'web'
+        with:
+          node-version: '22'
+      - name: Prepare JavaScript, TypeScript, Python, Ruby and PHP tools
+        if: matrix.suite == 'web'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ruby rake php-cli composer
+          python3 -m pip install build setuptools wheel uv
+          npm install --global --prefix "$RUNNER_TOOL_CACHE/ctx-web" pnpm@10 yarn@1.22.22 typescript@5 bun@1 deno@2
+          echo "$RUNNER_TOOL_CACHE/ctx-web/bin" >> "$GITHUB_PATH"
+      - uses: dart-lang/setup-dart@v1
+        if: matrix.suite == 'extras'
+        with:
+          sdk: stable
+      - name: Prepare extra project tools
+        if: matrix.suite == 'extras'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ruby bundler rake phpunit
+          python3 -m pip install poetry ziglang==0.13.0
+          sdk="$RUNNER_TOOL_CACHE/ctx-extras"
+          mkdir -p "$sdk/bin"
+          ln -s "$(python3 -c 'import ziglang, pathlib; print(pathlib.Path(ziglang.__file__).with_name("zig"))')" "$sdk/bin/zig"
+          dart_bin=$(realpath "$(command -v dart)")
+          if [[ "$dart_bin" != "$RUNNER_TOOL_CACHE/"* ]]; then
+            cp -a "${dart_bin%/bin/dart}" "$sdk/dart"
+            echo "$sdk/dart/bin" >> "$GITHUB_PATH"
+          fi
+          GOBIN="$sdk/bin" go install github.com/go-task/task/v3/cmd/task@v3.40.1
+          cargo install --root "$sdk" --locked --version 1.38.0 just
+          echo "$sdk/bin" >> "$GITHUB_PATH"
+      - name: Check the runner's Xcode toolchain
+        if: matrix.suite == 'apple'
+        run: swift --version
+      - name: Exercise real builds, tests and expected failures
+        run: python3 -B tests/toolchain_matrix.py --suite ${{ matrix.suite }} --ctx target/release/ctx --jobs 1

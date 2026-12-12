@@ -17,6 +17,7 @@ mod hooks;
 mod install;
 mod mcp;
 mod parser;
+mod project;
 mod rpc;
 mod store;
 

@@ -25,7 +25,7 @@ use crate::base::simd::{
 };
 use crate::parser::{
     build_cleaned_code_buffer_for_ext, clean_lang_tag, extract_symbols, file_parser_kind,
-    SymbolSpan,
+    FileKind, SymbolSpan,
 };
 use index::WorkspaceIndexCache;
 use session::{DedupRing, DeltaSnapshotRing, SessionShardMap};
@@ -74,8 +74,14 @@ impl PathInterner {
 struct BodyDedupKey {
     content_hash64: u64,
     size_bytes: u32,
-    parser_kind: u8,
+    parser_kind: FileKind,
     clean_lang: u8,
+}
+
+fn symbol_bytes(symbols: &[SymbolSpan]) -> usize {
+    symbols.iter().fold(std::mem::size_of_val(symbols), |size, symbol| {
+        size.saturating_add(symbol.name.len()).saturating_add(symbol.signature.len())
+    })
 }
 
 fn sub_atomic_saturating(counter: &AtomicUsize, freed: usize) {
@@ -220,23 +226,6 @@ pub struct CachedFile {
 }
 
 impl CachedFile {
-    fn without_body(&self) -> Self {
-        Self {
-            norm_path: Arc::clone(&self.norm_path),
-            rel_path: self.rel_path.clone(),
-            mtime_ns: self.mtime_ns,
-            ctime_ns: self.ctime_ns,
-            ino: self.ino,
-            content_hash64: self.content_hash64,
-            path_id: self.path_id,
-            size_bytes: self.size_bytes,
-            line_count: self.line_count,
-            symbols: Arc::clone(&self.symbols),
-            body: None,
-            last_access: AtomicU64::new(self.last_access.load(Ordering::Relaxed)),
-        }
-    }
-
     #[inline]
     pub fn has_body(&self) -> bool {
         self.body.is_some()
@@ -314,6 +303,8 @@ type FileShardMap = FastHashMap<Arc<str>, Arc<CachedFile>>;
 pub struct RamStore {
     pub max_ram_bytes: usize,
     used_ram_bytes: RwLock<Arc<AtomicUsize>>,
+    // Restored outlines have no ParsedBody or shared owner count.
+    snapshot_symbol_bytes: AtomicUsize,
     pub mutation_epoch: CachePadded<AtomicU64>,
     pub access_clock: CachePadded<AtomicU64>,
     pub cache_hits: CachePadded<AtomicU64>,
@@ -418,6 +409,7 @@ impl RamStore {
         let store = Self {
             max_ram_bytes: detect_ram_budget(),
             used_ram_bytes: RwLock::new(Arc::new(AtomicUsize::new(0))),
+            snapshot_symbol_bytes: AtomicUsize::new(0),
             mutation_epoch: CachePadded::new(AtomicU64::new(1)),
             access_clock: CachePadded::new(AtomicU64::new(1)),
             cache_hits: CachePadded::new(AtomicU64::new(0)),
@@ -460,6 +452,15 @@ impl RamStore {
     #[inline]
     pub fn used_ram_bytes(&self) -> usize {
         self.current_ram_counter().load(Ordering::Relaxed)
+            .saturating_add(self.snapshot_symbol_bytes.load(Ordering::Relaxed))
+    }
+
+    fn release_entry(&self, entry: &CachedFile) {
+        if let Some(body) = entry.body.as_deref() {
+            body.detach_cache_owner();
+        } else {
+            sub_atomic_saturating(&self.snapshot_symbol_bytes, symbol_bytes(&entry.symbols));
+        }
     }
 
     #[inline]
@@ -508,9 +509,7 @@ impl RamStore {
         for sh in self.shards.iter() {
             if let Ok(mut g) = sh.write() {
                 for (_, entry) in g.drain() {
-                    if let Some(body) = entry.body.as_deref() {
-                        body.detach_cache_owner();
-                    }
+                    self.release_entry(&entry);
                 }
             }
         }
@@ -547,7 +546,7 @@ impl RamStore {
         for (s_idx, sh) in self.shards.iter().enumerate() {
             if let Ok(guard) = sh.read() {
                 for v in guard.values() {
-                    if v.has_body() {
+                    if v.has_body() || !v.symbols.is_empty() {
                         candidates.push((
                             v.last_access.load(Ordering::Relaxed),
                             s_idx as u8,
@@ -572,12 +571,11 @@ impl RamStore {
                 continue;
             };
             if let Ok(mut guard) = self.shards[s_idx as usize].write() {
-                if let Some(existing) = guard.get(&key).cloned() {
-                    if let Some(body) = existing.body.as_deref() {
-                        let stripped = Arc::new(existing.without_body());
-                        guard.insert(key, stripped);
-                        body.detach_cache_owner();
-                    }
+                // The shared body owns the outline charge. Drop both references
+                // on eviction so a file can never retain uncharged symbol names.
+                if let Some(existing) = guard.remove(&key) {
+                    self.release_entry(&existing);
+                    self.dirty_since_save.store(true, Ordering::Relaxed);
                 }
             }
         }
@@ -588,9 +586,7 @@ impl RamStore {
         let s_idx = shard_idx_for(&key);
         if let Ok(mut guard) = self.shards[s_idx].write() {
             if let Some(old) = guard.remove(key.as_str()) {
-                if let Some(body) = old.body.as_deref() {
-                    body.detach_cache_owner();
-                }
+                self.release_entry(&old);
                 self.dirty_since_save.store(true, Ordering::Relaxed);
             }
         }
@@ -609,9 +605,7 @@ impl RamStore {
         let s_idx = shard_idx_for(&key);
         let old_entry = if let Ok(mut guard) = self.shards[s_idx].write() {
             guard.remove(key.as_str()).inspect(|old| {
-                if let Some(body) = old.body.as_deref() {
-                    body.detach_cache_owner();
-                }
+                self.release_entry(old);
                 self.dirty_since_save.store(true, Ordering::Relaxed);
             })
         } else {
@@ -797,7 +791,7 @@ impl RamStore {
         let dedup_key = BodyDedupKey {
             content_hash64,
             size_bytes: st.size_bytes as u32,
-            parser_kind: file_parser_kind(canon_path),
+            parser_kind: file_parser_kind(canon_path, &raw_bytes),
             clean_lang: clean_lang_tag(canon_path),
         };
 
@@ -832,9 +826,10 @@ impl RamStore {
                     &scanned.line_offsets,
                 )),
             };
-            let content_len = scanned.text.len();
-            let charge_bytes =
-                (content_len + (scanned.line_offsets.len() << 2)).min(u32::MAX as usize) as u32;
+            let charge_bytes = scanned.text.len()
+                .saturating_add(std::mem::size_of_val(&*scanned.line_offsets))
+                .saturating_add(symbol_bytes(&symbols))
+                .min(u32::MAX as usize) as u32;
             let content_bloom = trigram_bloom128_ascii_lower(scanned.text.as_bytes());
             let built = Arc::new(ParsedBody::new(
                 Arc::from(scanned.text),
@@ -907,9 +902,7 @@ impl RamStore {
             body.attach_cache_owner();
             let old = guard.insert(key_arc, Arc::clone(&new_entry));
             if let Some(ref old_entry) = old {
-                if let Some(old_body) = old_entry.body.as_deref() {
-                    old_body.detach_cache_owner();
-                }
+                self.release_entry(old_entry);
             }
             self.dirty_since_save.store(true, Ordering::Relaxed);
             old
@@ -1221,7 +1214,26 @@ mod tests {
         assert!(!e_cm.symbols.is_empty());
         assert!(e_notes.symbols.is_empty());
 
-        // Forced eviction path strips bodies and releases shared charge cleanly
+        // A shared suffix or unknown extension cannot override the actual grammar.
+        for (source, other, body, expected) in [
+            ("build.gradle.kts", "plain.kts", "dependencies {\n}\n", "dependencies"),
+            ("run", "plain.txt", "#!/usr/bin/env bash\nlaunch() { :; }\n", "launch"),
+            ("source.S", "plain.suffix", ".globl work\nwork:\n  ret\n", "work"),
+            ("go.mod", "other.mod", "module example.test/lib\n", "example.test/lib"),
+            ("Cargo.lock", "plain.lock", "[[package]]\nname = \"core\"\n", "package[0].name"),
+        ] {
+            let first = dir.join("wt1").join(source);
+            let second = dir.join("wt1").join(other);
+            fs::write(&first, body).unwrap();
+            fs::write(&second, body).unwrap();
+            let unparsed = store.get_full_entry(&second, Some(&dir)).unwrap();
+            let parsed = store.get_full_entry(&first, Some(&dir)).unwrap();
+            assert!(parsed.symbols.iter().any(|s| s.name.as_ref() == expected), "{source}");
+            assert!(!unparsed.symbols.iter().any(|s| s.name.as_ref() == expected), "{other}");
+            assert!(!Arc::ptr_eq(parsed.body.as_ref().unwrap(), unparsed.body.as_ref().unwrap()));
+        }
+
+        // Forced eviction drops both cached body and outline references.
         store.clear_all();
         let live_before_clear = store.get_full_entry(&p1, Some(&dir)).unwrap();
         let _live2 = store.get_full_entry(&p2, Some(&dir)).unwrap();

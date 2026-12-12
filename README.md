@@ -70,6 +70,90 @@ Optional `pack --diff` includes changed and untracked files under the
 current directory. It uses rename destinations and reports skipped paths.
 In a shared worktree prefer explicit selectors to keep unrelated edits out.
 
+## Project navigation and builds
+
+Run `ctx build PATH` for a static preview. Add `--json` for project metadata
+and the exact argument array of each step. Specify a directory, a manifest,
+or a supported source file. Select a system with `--system` if several match.
+The CLI refuses ambiguous inputs before execution.
+
+```sh
+ctx sym 'Cargo.toml#workspace.members' 'Cargo.toml#dependencies.serde'
+ctx sym 'Cargo.lock#package[1].name'   # zero-based array-of-tables index
+ctx impact scripts/check.sh
+ctx build ./service --system cargo --module core --action test
+ctx build ./jvm --system gradle --module :app --action test
+ctx build ./project.csproj --profile Release
+ctx build scripts/check.sh --action check --run
+ctx build scripts/check.sh --action script --run -- 'one literal argument'
+ctx build kernel.S --action assemble --run
+ctx build kernel.o --action disassemble --run > kernel.listing
+ctx asm kernel.listing --arch x86_64 --baseline previous.listing
+```
+
+For MCP send `{"paths":["service"],"view":"build"}` to `ctx_inspect`.
+This view accepts a single path inside the client root and optional `system`,
+`action`, `module`, `profile`, `target`, `wrapper`, `deps` and `max_bytes`.
+The current client reads bounded manifests directly. The request starts no
+daemon, Git process, SDK or script. Ordinary MCP initialization is unchanged.
+A client started before the upgrade needs to reconnect for the new schema.
+
+### Launch contract
+
+Only CLI `--run` launches the selected recipe. The working directory is the
+selected project. Each step uses an installed executable from an absolute,
+trusted SDK or system directory on PATH. User-managed tool installations
+are trusted. Project-local tools, relative PATH entries and unverified
+Windows batch launchers are rejected. Missing tools return `tool_missing`
+and exit 127. A failed step stops the recipe and preserves the exit code.
+A script requires its exact path and `--action script`. Only that action
+accepts arguments after `--`. Syntax checks remove shell startup overrides.
+
+Builds, tests, package scripts and wrappers execute project code. Use them
+only with trusted inputs. CTX requests offline operation where supported
+(Cargo and Gradle offline, Maven `-o`, Go proxy off, .NET no restore, CMake
+FetchContent disconnected, Meson no downloads). This gives no network
+isolation. `--deps normal` allows normal dependency resolution. It is
+required for `--wrapper` (Gradle or Maven on Unix), Swift, Bun, uv, Poetry,
+Composer, PHPUnit, Bundler, Zig and Dart. Wrappers can fetch their distribution.
+CTX never retries a failure with different permissions or dependency options.
+
+### Coverage by level
+
+Each CI build fixture produces an artifact and checks an intentional failure.
+Test fixtures require an observed passing and failing test. Check-only profiles
+use a valid and invalid input. The Linux matrix runs on x86-64 except for
+the additional ARM64 assembly job. SwiftPM runs on macOS. CLI portability
+checks on Windows do not imply coverage of every SDK there.
+
+| Level | Systems and scope |
+|---|---|
+| Build and test | Cargo, Go, Gradle (Groovy and Kotlin DSL), Maven, dotnet, CMake/CTest, Make, Ninja, Meson, npm, pnpm, Yarn Classic, Bun, Rake, Composer, SwiftPM |
+| Build | rustc, javac, kotlinc, MSBuild via dotnet, gcc/g++ and clang/clang++ object files, tsc, Python build, uv, Poetry, Just, Task, Zig, Dart `bin/main.dart` |
+| Test | pytest, PHPUnit |
+| Checks | Cargo check, Go vet, Python py_compile, Deno check, ShellCheck, Bundler check |
+| Shell syntax and explicit scripts | Bash, sh, zsh, ksh, fish, supported literal shebangs |
+| Assembly | GAS, cc/Clang, NASM ELF64 on x86-64, GAS and Clang on AArch64. GNU and LLVM objdump, static instruction and baseline reports |
+| Project observations | Cargo workspace and path edges, Go modules/workspaces, Gradle tasks/projects/catalogs, Maven parent/modules, .NET solution and references, JS/TS and Python metadata, native build targets |
+| Declaration navigation | C/C++ and CUDA, Rust, Go, Java, Kotlin, Groovy, C#, F#, Python, JS/TS, Swift, Zig, Dart, Ruby, PHP, Shell, PowerShell, batch labels, assembly |
+| Basic declaration patterns | Lua, Scala, Elixir, Erlang, Haskell, OCaml, R, Julia, Fortran, Objective-C, Solidity, Perl, Clojure |
+| Keys, headings or structural patterns | TOML, JSON/JSONC, YAML, XML, INI, properties, HTML, CSS/SCSS, Vue, Svelte, SQL, GraphQL, Protobuf, HCL, Markdown/MDX, Dockerfile, Jenkinsfile, Bazel |
+| Format or manifest detection | OpenAPI, Compose, Kubernetes and CI YAML use generic format navigation. Bazel, sbt and Flutter have no executable profile |
+
+Project links and related tests are static hints. Manifests are limited to
+256 KiB each. Computed or conditional declarations can be partial. XML entities
+are never fetched. For repeated tables, indexed selectors distinguish records.
+Symbol budgets prevent long sections from multiplying memory use. An upgrade
+discards old cached outlines and rebuilds them on demand.
+
+`ctx asm` accepts source or a standalone listing. Select `--arch aarch64`
+or `--arch x86_64` when auto-detection is ambiguous. A compact disassembly can
+be truncated. Use a complete listing for full-file counts. Counts and stack
+operations describe the static text and cannot establish runtime latency.
+
+See [the real toolchain matrix](tests/toolchain_matrix.py) and
+[the mixed-workload benchmark](benchmarks/README.md) for reproducible inputs.
+
 ## Savings at a Glance (Native vs CTX `v2.5.0`)
 
 Measured across 5 models in two-turn **Cold → Warm** sessions (`30/30` exact `file:line`, `0` errors):

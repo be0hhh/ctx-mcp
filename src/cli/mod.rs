@@ -1,6 +1,8 @@
 //! Top-level CLI command dispatcher for `ctx`.
 
+mod build;
 pub mod diag;
+mod execute;
 pub mod search_args;
 
 use crate::base::json::{self, Json};
@@ -994,6 +996,8 @@ pub fn dispatch(args: &[String]) -> i32 {
             }
             install::update::run_update_cli(&args[1..])
         }
+        "build" => build::cli(&args[1..]),
+        "asm" => build::asm(&args[1..]),
         "diag" => {
             if has_help_before_dd(&args[1..]) {
                 println!("{DIAG_USAGE}");
@@ -1472,6 +1476,8 @@ fn print_usage() {
          \x20 ctx edit [--dry-run] [--session ID] --json '<payload>'\n\
          \x20 ctx refactor <old_name> <new_name> <paths...> [--session ID] [--apply]\n\
          \x20 ctx git [diff|status|log|show] [--staged] [--stat] [--rev R] [--symbol S] [--no-hashes] [--session ID] [--] [paths...]\n\
+         \x20 ctx build [PATH] [--system NAME] [--action ACTION] [--json] [--run] (preview by default)\n\
+         \x20 ctx asm LISTING [--baseline PATH] [--arch x86_64|aarch64]\n\
          \x20 ctx diag [--file PATH] [--hashes] [--max-errors 15] [--context 2] [-- <cmd> [args...]]\n\
          \x20 ctx memo <put|get|list|clear|changes|pack|pack-get|packs> [--topic K] [--summary S] [--since N] [--limit N] [--max-bytes N] [--session ID] [paths...]\n\
          \x20 ctx capsule <claim|prepare> [key] [--assignment TEXT] [--workspace inherit|branch|share]\n\
